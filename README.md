@@ -1,0 +1,41 @@
+# Notecards
+
+A study app for notecards, organized as **Class → Folder → Set → Card**.
+It is a plain HTML/CSS/JavaScript web app (no build step, no dependencies) that
+runs in any modern browser, including Safari on iPhone and iPad, and can be
+installed to the Home Screen as a PWA.
+
+## Run it
+
+```bash
+cd ~/code/notecards
+python3 -m http.server 8080 --bind 0.0.0.0
+```
+
+Open <http://localhost:8080>.
+
+### On an iPhone/iPad on the same Wi-Fi
+Find your Mac's address (`ipconfig getifaddr en0`) and open `http://<that-ip>:8080`
+in Safari. Everything works over plain http on your LAN except offline caching and
+"Add to Home Screen" as a full app, which need https. For that, deploy the folder to
+any static host (GitHub Pages, Netlify, Cloudflare Pages) and use
+Share → Add to Home Screen.
+
+## Where data lives
+In the browser's IndexedDB, on that device only (no account, no sync yet).
+Use the **⋯** button on the Classes screen to export a JSON backup or import one.
+Note: Safari may clear site data for sites you haven't visited in a while unless the
+app is added to the Home Screen, so export backups now and then.
+
+## Code layout
+- `index.html` – shell, PWA meta tags
+- `js/db.js` – data layer (IndexedDB). The only file that touches storage; replace
+  or extend it to add a sync backend later.
+- `js/app.js` – hash router, screens, study mode
+- `css/app.css` – mobile-first responsive styles, dark mode, safe-area insets
+- `sw.js`, `manifest.webmanifest`, `icons/` – PWA/offline support
+  (bump `VERSION` in `sw.js` when you change files, so installed copies update)
+
+## Later: Mac / Windows
+The app is static files, so a desktop wrapper such as Tauri or Electron can load
+this folder as-is.
