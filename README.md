@@ -5,7 +5,16 @@ It is a plain HTML/CSS/JavaScript web app (no build step, no dependencies) that
 runs in any modern browser, including Safari on iPhone and iPad, and can be
 installed to the Home Screen as a PWA.
 
-## Run it
+## Live app
+<https://josephjacksonblackmon.github.io/notecards/> (hosted on GitHub Pages from `main`).
+
+Install on iPhone/iPad: open the link in Safari → Share → **Add to Home Screen**.
+It then opens full-screen like an app and works offline.
+
+To publish changes: bump `VERSION` in `sw.js`, commit, and `git push`. Pages
+redeploys in a minute or two; installed copies pick it up on next launch.
+
+## Run it locally
 
 ```bash
 cd ~/code/notecards
@@ -17,9 +26,7 @@ Open <http://localhost:8080>.
 ### On an iPhone/iPad on the same Wi-Fi
 Find your Mac's address (`ipconfig getifaddr en0`) and open `http://<that-ip>:8080`
 in Safari. Everything works over plain http on your LAN except offline caching and
-"Add to Home Screen" as a full app, which need https. For that, deploy the folder to
-any static host (GitHub Pages, Netlify, Cloudflare Pages) and use
-Share → Add to Home Screen.
+"Add to Home Screen" as a full app, which need https. Use the live link above for those.
 
 ## Where data lives
 In the browser's IndexedDB, on that device only (no account, no sync yet).
