@@ -56,7 +56,7 @@ function openForm({ title, fields, submitLabel = 'Save', extraButton, onSubmit, 
       const common = `name="${f.name}" id="f-${f.name}" placeholder="${esc(f.placeholder || '')}" ${f.required === false ? '' : 'required'}`;
       const input = f.type === 'textarea'
         ? `<textarea ${common} rows="4">${esc(f.value || '')}</textarea>`
-        : `<input type="${f.type || 'text'}" ${common} value="${esc(f.value || '')}" autocomplete="${f.autocomplete || 'off'}" maxlength="200"${f.type === 'email' ? ' autocapitalize="off" inputmode="email"' : ''}>`;
+        : `<input type="${f.type || 'text'}" ${common} value="${esc(f.value || '')}" autocomplete="${f.autocomplete || 'off'}" maxlength="200"${f.type === 'email' ? ' autocapitalize="off" spellcheck="false" inputmode="email"' : ''}${f.noCaps ? ' autocapitalize="off" autocorrect="off" spellcheck="false"' : ''}>`;
       if (f.type === 'password') {
         // A Show button, so a typo in a masked password is visible before it's saved.
         return `<label for="f-${f.name}">${esc(f.label)}</label>
@@ -218,37 +218,20 @@ function timeAgo(t) {
   return new Date(t).toLocaleString();
 }
 
+const looksLikeEmail = (v) => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v);
+
 async function accountSheet() {
   const st = sync.getStatus();
-  if (!st.user) {
-    const res = await openForm({
-      title: 'Sync across devices',
-      note: 'Sign in to keep your classes and cards in sync on all your devices. Cards already on this device are added to your account.',
-      fields: [
-        { name: 'email', label: 'Email', type: 'email', autocomplete: 'username', placeholder: 'you@example.com' },
-        { name: 'password', label: 'Password', type: 'password', autocomplete: 'current-password', placeholder: 'At least 6 characters' },
-      ],
-      submitLabel: 'Sign in',
-      extraButton: 'Create account',
-      links: [{ label: 'Forgot password? Change email?', value: 'forgot' }],
-      onSubmit: (v) => (v.extra ? sync.signUp(v.email, v.password) : sync.signIn(v.email, v.password).then(() => 'signed-in')),
-    });
-    if (res?.link === 'forgot') {
-      await forgotSheet(res.email);
-    } else if (res?.value === 'confirm-email') {
-      await alertDialog(`We sent a confirmation link to ${res.email}. Open it, then come back here and sign in.`);
-    } else if (res?.value === 'signed-in') {
-      toast('Signed in, syncing');
-      route();
-    }
-    return;
-  }
-  const detail = st.state === 'error' ? `Last sync failed: ${st.error}`
+  if (!st.user) return signInSheet();
+  const who = st.user.username ? `@${st.user.username}` : st.user.email;
+  const syncLine = st.state === 'error' ? `Last sync failed: ${st.error}`
     : st.state === 'offline' ? "You're offline. Changes are saved here and will sync when you reconnect."
     : `Last synced ${timeAgo(st.lastSync)}.`;
-  const choice = await actionSheet(st.user.email, [
+  const detail = st.user.username ? `${st.user.email}. ${syncLine}` : syncLine;
+  const choice = await actionSheet(who, [
+    ...(st.user.username ? [] : [{ label: 'Choose a username', value: 'change' }]),
     { label: 'Sync now', value: 'sync' },
-    { label: 'Change email or password', value: 'change' },
+    { label: st.user.username ? 'Change username, email or password' : 'Change email or password', value: 'change' },
     { label: 'Sign out', value: 'signout', danger: true },
   ], detail);
   if (choice === 'change') {
@@ -270,15 +253,67 @@ async function accountSheet() {
   }
 }
 
+async function signInSheet(login = '') {
+  const res = await openForm({
+    title: 'Sync across devices',
+    note: 'Sign in to keep your classes and cards in sync on all your devices. Cards already on this device are added to your account.',
+    fields: [
+      { name: 'login', label: 'Email or username', type: 'text', noCaps: true, autocomplete: 'username', value: login, placeholder: 'you@example.com or username' },
+      { name: 'password', label: 'Password', type: 'password', autocomplete: 'current-password', placeholder: 'Your password' },
+    ],
+    submitLabel: 'Sign in',
+    links: [
+      { label: 'Forgot password? Change email?', value: 'forgot' },
+      { label: 'New here? Create an account', value: 'signup' },
+    ],
+    onSubmit: (v) => sync.signIn(v.login, v.password),
+  });
+  if (res?.link === 'forgot') return forgotSheet(looksLikeEmail(res.login) ? res.login : '');
+  if (res?.link === 'signup') return signUpSheet(looksLikeEmail(res.login) ? { email: res.login } : { username: res.login });
+  if (res) {
+    const u = sync.getStatus().user;
+    toast(u?.username ? `Signed in as @${u.username}` : 'Signed in, syncing');
+    route();
+    if (u && !u.username) setTimeout(() => toast('Tip: choose a username from the sync menu'), 2400);
+  }
+}
+
+async function signUpSheet({ username = '', email = '' } = {}) {
+  const res = await openForm({
+    title: 'Create an account',
+    note: `Pick a username; you can sign in with it or your email. ${sync.USERNAME_RULE}`,
+    fields: [
+      { name: 'username', label: 'Username', type: 'text', noCaps: true, autocomplete: 'username', value: sync.normalizeUsername(username), placeholder: 'e.g. jackson_b' },
+      { name: 'email', label: 'Email', type: 'email', autocomplete: 'email', value: email, placeholder: 'you@example.com' },
+      { name: 'password', label: 'Password', type: 'password', autocomplete: 'new-password', placeholder: 'At least 6 characters' },
+    ],
+    submitLabel: 'Create account',
+    links: [{ label: 'Already have an account? Sign in', value: 'signin' }],
+    onSubmit: (v) => {
+      if (!sync.validUsername(sync.normalizeUsername(v.username))) throw new Error(sync.USERNAME_RULE);
+      if (!looksLikeEmail(v.email)) throw new Error('Enter a valid email address.');
+      if (v.password.length < 6) throw new Error('Password must be at least 6 characters.');
+      return sync.signUp(v.email, v.password, v.username);
+    },
+  });
+  if (res?.link === 'signin') return signInSheet(res.username || res.email);
+  if (res?.value === 'confirm-email') {
+    await alertDialog(`Welcome, @${sync.normalizeUsername(res.username)}! We sent a confirmation link to ${res.email}. Open it, then come back and sign in with your username or email.`);
+  } else if (res?.value === 'signed-in') {
+    toast(`Signed in as @${sync.normalizeUsername(res.username)}`);
+    route();
+  }
+}
+
 // Step 1 of a reset: email a link that signs the user in on this device.
 async function forgotSheet(email = '') {
   const res = await openForm({
     title: 'Reset password or email',
-    note: "Enter the email you signed up with. We'll send a link that signs you in, then you can set a new password, change your email, or both.",
-    fields: [{ name: 'email', label: 'Account email', type: 'email', autocomplete: 'username', value: email, placeholder: 'you@example.com' }],
+    note: "Enter the email you signed up with (not your username). We'll send a link that signs you in, then you can set a new password, change your email, or both.",
+    fields: [{ name: 'email', label: 'Account email', type: 'email', autocomplete: 'email', value: email, placeholder: 'you@example.com' }],
     submitLabel: 'Send link',
     onSubmit: (v) => {
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v.email)) throw new Error('Enter a valid email address.');
+      if (!looksLikeEmail(v.email)) throw new Error('Enter a valid email address.');
       return sync.requestPasswordReset(v.email);
     },
   });
@@ -286,24 +321,31 @@ async function forgotSheet(email = '') {
   await alertDialog(`If there's an account for ${res.email}, a reset link is on its way. Open it on this device, in the same browser you're using now. If you added Notecards to your Home Screen, open the link in Safari and reset there; the Home Screen app then signs in with the new password.`);
 }
 
-// Step 2 (after the reset link), or "Change email or password" while signed in.
+// Step 2 (after the reset link), or "Change username, email or password" while signed in.
 async function changeAccountSheet({ recovery }) {
   const st = sync.getStatus();
   if (!st.user) return;
+  const hadUsername = !!st.user.username;
+  const usernameField = {
+    name: 'username', label: 'Username', type: 'text', noCaps: true, autocomplete: 'username',
+    value: st.user.username || '', placeholder: hadUsername ? '' : 'Choose a username (optional)', required: false,
+  };
+  const passwordField = { name: 'password', label: 'New password', type: 'password', autocomplete: 'new-password', placeholder: 'At least 6 characters', required: recovery };
+  const emailField = { name: 'email', label: 'Email', type: 'email', autocomplete: 'email', value: st.user.email };
   const res = await openForm({
-    title: recovery ? 'Set a new password' : 'Change email or password',
+    title: recovery ? 'Set a new password' : hadUsername ? 'Change username, email or password' : 'Change email or password',
     note: recovery
-      ? `You're signed in as ${st.user.email}. Choose a new password. You can change your email here too.`
-      : 'Leave the password blank to keep your current one.',
-    fields: [
-      { name: 'password', label: 'New password', type: 'password', autocomplete: 'new-password', placeholder: 'At least 6 characters', required: recovery },
-      { name: 'email', label: 'Email', type: 'email', autocomplete: 'username', value: st.user.email },
-    ],
+      ? `You're signed in as ${st.user.email}. Choose a new password. You can change your email or username here too.`
+      : `Leave the password blank to keep your current one. ${sync.USERNAME_RULE}`,
+    fields: recovery ? [passwordField, usernameField, emailField] : [usernameField, passwordField, emailField],
     submitLabel: 'Save',
     onSubmit: (v) => {
+      const username = sync.normalizeUsername(v.username);
+      if (hadUsername && !username) throw new Error("Usernames can be changed but not removed.");
+      if (username && !sync.validUsername(username)) throw new Error(sync.USERNAME_RULE);
       if (v.password && v.password.length < 6) throw new Error('Password must be at least 6 characters.');
-      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v.email)) throw new Error('Enter a valid email address.');
-      return sync.updateAccount({ password: v.password, email: v.email });
+      if (!looksLikeEmail(v.email)) throw new Error('Enter a valid email address.');
+      return sync.updateAccount({ password: v.password, email: v.email, username: username || undefined });
     },
   });
   if (!res) {
@@ -311,6 +353,8 @@ async function changeAccountSheet({ recovery }) {
     return;
   }
   const done = [];
+  const newName = sync.normalizeUsername(res.username);
+  if (newName && newName !== (st.user.username || '')) done.push(`Username set to @${newName}.`);
   if (res.password) done.push('Password updated.');
   if (res.value.emailPending) done.push(`To finish changing your email to ${res.email}, click the confirmation link we sent there. Supabase may also send one to your current address; confirm both. Until then, sign in with ${st.user.email}.`);
   else if (res.email.toLowerCase() !== st.user.email.toLowerCase()) done.push(`Email changed to ${res.email}.`);

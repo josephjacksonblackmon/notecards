@@ -53,12 +53,55 @@ async function authRequest(path, body, token, method = 'POST') {
 }
 
 function storeAuth(json) {
+  const prev = session();
   saveSession({
     access_token: json.access_token,
     refresh_token: json.refresh_token,
     expires_at: Date.now() + (json.expires_in || 3600) * 1000,
-    user: { id: json.user.id, email: json.user.email },
+    user: {
+      id: json.user.id,
+      email: json.user.email,
+      // Keep the cached username across token refreshes (the auth server doesn't know it).
+      username: prev?.user?.id === json.user.id ? prev.user.username : undefined,
+    },
   });
+}
+
+// ---------- usernames ----------
+export const USERNAME_RULE = 'Usernames are 3 to 20 characters: lowercase letters, numbers and _.';
+export const normalizeUsername = (u) => (u || '').trim().toLowerCase();
+export const validUsername = (u) => /^[a-z0-9_]{3,20}$/.test(u);
+
+// Calls a database function as an anonymous visitor (used before sign-in).
+async function rpcAnon(name, args) {
+  const res = await fetch(`${base}/rest/v1/rpc/${name}`, {
+    method: 'POST',
+    headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
+    body: JSON.stringify(args),
+  });
+  const json = await res.json().catch(() => null);
+  if (!res.ok) throw new AuthError(json?.message || `Request failed (${res.status})`);
+  return json;
+}
+
+export async function usernameAvailable(username) {
+  return rpcAnon('username_available', { p_username: normalizeUsername(username) });
+}
+
+// Loads this account's username into the session cache (null if it hasn't picked one).
+async function loadUsername() {
+  const s = session();
+  if (!s) return null;
+  try {
+    const rows = await rest(`profiles?select=username&user_id=eq.${s.user.id}`);
+    const username = rows[0]?.username ?? null;
+    const cur = session();
+    if (cur) saveSession({ ...cur, user: { ...cur.user, username } });
+    setStatus({});
+    return username;
+  } catch {
+    return s.user.username ?? null; // offline: keep what we had
+  }
 }
 
 // Returns a valid access token, refreshing it when close to expiry.
@@ -82,8 +125,16 @@ async function accessToken() {
   return refreshing;
 }
 
-export async function signIn(email, password) {
+// `login` is an email or a username. A username is swapped for its email by a database function
+// that only answers when the password is right, so usernames can't be used to look up emails.
+export async function signIn(login, password) {
+  let email = login.trim();
+  if (!email.includes('@')) {
+    email = await rpcAnon('email_for_login', { p_username: normalizeUsername(email), p_password: password });
+    if (!email) throw new AuthError('Invalid login credentials');
+  }
   storeAuth(await authRequest('token?grant_type=password', { email, password }));
+  await loadUsername();
   localStorage.removeItem(CURSOR_KEY);
   await db.markAllDirty(); // merge this device's existing cards into the account
   setStatus({ state: 'syncing', error: null });
@@ -91,11 +142,23 @@ export async function signIn(email, password) {
 }
 
 // Returns 'signed-in' or 'confirm-email' (when the project requires email confirmation first).
-export async function signUp(email, password) {
+export async function signUp(email, password, username) {
+  username = normalizeUsername(username);
+  if (!validUsername(username)) throw new AuthError(USERNAME_RULE);
+  if (!(await usernameAvailable(username))) throw new AuthError('That username is taken. Try another.');
   // Supabase only honours redirect_to if it's in the project's allowed Redirect URLs; otherwise it uses the Site URL.
-  const json = await authRequest(`signup?redirect_to=${linkReturnUrl()}`, { email, password });
+  // The username rides along as user metadata; a database trigger saves it to profiles.
+  let json;
+  try {
+    json = await authRequest(`signup?redirect_to=${linkReturnUrl()}`, { email, password, data: { username } });
+  } catch (e) {
+    // Someone took the name between the check and now: the trigger's unique check fails the sign-up.
+    if (/database error saving new user/i.test(e.message)) throw new AuthError('That username is taken. Try another.');
+    throw e;
+  }
   if (json.access_token) {
     storeAuth(json);
+    await loadUsername();
     localStorage.removeItem(CURSOR_KEY);
     await db.markAllDirty();
     await syncNow();
@@ -138,6 +201,7 @@ export async function handleAuthRedirect() {
       localStorage.removeItem(CURSOR_KEY);
       await db.markAllDirty();
     }
+    await loadUsername();
     if (type === 'recovery') return { message: null, recovery: true };
     if (type === 'email_change') return { message: `Email changed to ${user.email}` };
     return { message: `Email confirmed, signed in as ${user.email}` };
@@ -154,17 +218,38 @@ export async function requestPasswordReset(email) {
 // Changes the signed-in user's password and/or email. A new email only takes effect once the
 // user clicks the confirmation link Supabase sends (to the new address, and by default the old one too).
 // Returns { emailPending: boolean }.
-export async function updateAccount({ password, email }) {
+export async function updateAccount({ password, email, username }) {
   const body = {};
   if (password) body.password = password;
   const current = session()?.user?.email;
   if (email && email.toLowerCase() !== (current || '').toLowerCase()) body.email = email;
-  if (!Object.keys(body).length) throw new Error('Nothing to change.');
+  username = username === undefined ? undefined : normalizeUsername(username);
+  const usernameChanged = username !== undefined && username !== (session()?.user?.username || '');
+  if (!Object.keys(body).length && !usernameChanged) throw new Error('Nothing to change.');
+  if (usernameChanged) await setUsername(username); // first, so a taken name stops everything
+  if (!Object.keys(body).length) { setStatus({}); return { emailPending: false }; }
   const user = await authRequest(`user?redirect_to=${linkReturnUrl()}`, body, await accessToken(), 'PUT');
   const emailPending = !!body.email && (user.email || '').toLowerCase() !== body.email.toLowerCase();
   if (body.email && !emailPending) saveSession({ ...session(), user: { ...session().user, email: user.email } });
   setStatus({}); // refresh the pill/account sheet with the current email
   return { emailPending };
+}
+
+async function setUsername(username) {
+  if (!validUsername(username)) throw new Error(USERNAME_RULE);
+  const s = session();
+  try {
+    await rest('profiles?on_conflict=user_id', {
+      method: 'POST',
+      prefer: 'resolution=merge-duplicates,return=minimal',
+      body: { user_id: s.user.id, username, updated_at: new Date().toISOString() },
+    });
+  } catch (e) {
+    if (/duplicate key|profiles_username_key|unique/i.test(e.message)) throw new Error('That username is taken. Try another.');
+    throw e;
+  }
+  const cur = session();
+  saveSession({ ...cur, user: { ...cur.user, username } });
 }
 
 // Uploads pending changes, then removes this device's copy. Refuses if the upload fails,
@@ -273,7 +358,10 @@ export function syncNow() {
 let pushTimer = null;
 export function start() {
   if (!configured) return;
-  if (isSignedIn()) setStatus({ state: 'synced' });
+  if (isSignedIn()) {
+    setStatus({ state: 'synced' });
+    if (session().user.username === undefined) loadUsername();
+  }
   db.onLocalChange(() => {
     clearTimeout(pushTimer);
     pushTimer = setTimeout(syncNow, 1500);
