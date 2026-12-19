@@ -1,5 +1,6 @@
 import * as db from './db.js';
 import * as sync from './sync.js';
+import * as srs from './srs.js';
 
 const app = document.getElementById('app');
 
@@ -366,7 +367,7 @@ async function changeAccountSheet({ recovery }) {
 // or in the middle of a study session.
 let refreshPending = false;
 function refreshFromRemote() {
-  if (document.querySelector('.overlay') || location.hash.startsWith('#/study/')) { refreshPending = true; return; }
+  if (document.querySelector('.overlay') || /^#\/(study|review)\//.test(location.hash)) { refreshPending = true; return; }
   refreshPending = false;
   route({ keepScroll: true });
 }
@@ -498,14 +499,29 @@ async function setScreen(id) {
   if (!a) return notFound();
   const set = a.all.sets;
   const cards = await db.list('cards', id);
+  const progress = await db.getProgress(cards.map((c) => c.id));
+  const now = Date.now();
+  const dueCount = cards.filter((c) => srs.isDue(progress.get(c.id), now)).length;
+  const newCount = Math.min(srs.NEW_PER_SESSION, cards.filter((c) => srs.isNew(progress.get(c.id))).length);
+  const reviewCount = dueCount + newCount;
+  const nextDue = Math.min(...cards.map((c) => progress.get(c.id)).filter((p) => p && !srs.isNew(p)).map((p) => p.due));
+  const reviewNote = !cards.length ? ''
+    : reviewCount ? [dueCount && `${dueCount} due`, newCount && `${newCount} new`].filter(Boolean).join(' · ')
+    : Number.isFinite(nextDue) ? `All caught up. Next review ${dayLabel(nextDue)}.` : '';
   const parentHref = a.chain[a.chain.length - 2]?.href || '#/';
+  const dis = (on) => (on ? '' : 'disabled" aria-disabled="true');
   app.innerHTML = `
     ${header({ title: set.name, back: parentHref, crumbs: a.chain.slice(0, -1) })}
     <main class="content">
       <div class="set-bar">
         <span>${plural(cards.length, 'card')}</span>
-        <a class="btn primary ${cards.length ? '' : 'disabled'}" href="${cards.length ? `#/study/${id}` : '#'}" ${cards.length ? '' : 'aria-disabled="true"'}>Study</a>
+        <div class="set-actions">
+          <a class="btn ${dis(cards.length)}" href="#/study/${id}">Study</a>
+          <a class="btn ${dis(cards.length)}" href="#/study/${id}/shuffle">Shuffle</a>
+          <a class="btn primary ${dis(reviewCount)}" href="#/review/${id}">Review${reviewCount ? ` (${reviewCount})` : ''}</a>
+        </div>
       </div>
+      ${reviewNote ? `<p class="review-note">${esc(reviewNote)}${progress.size ? ' · <button class="link-btn inline" id="reset-progress">Reset progress</button>' : ''}</p>` : ''}
       ${cards.length ? `<ul class="cards">${cards.map((c) => `
         <li class="card-row" data-card="${c.id}" tabindex="0" role="button" aria-label="Edit card">
           <div class="card-side"><span class="side-label">Front</span><p>${esc(c.front)}</p></div>
@@ -543,6 +559,11 @@ async function setScreen(id) {
       route();
     }
   };
+  document.getElementById('reset-progress')?.addEventListener('click', async () => {
+    if (!(await confirmDialog('Reset review progress for this set? Every card goes back to "new". Your cards themselves are kept.', 'Reset'))) return;
+    await db.resetProgress(cards.map((c) => c.id));
+    route({ keepScroll: true });
+  });
   app.querySelectorAll('[data-card]').forEach((el) => {
     el.onclick = () => editCard(el.dataset.card);
     el.onkeydown = (e) => { if (e.key === 'Enter') editCard(el.dataset.card); };
@@ -550,15 +571,16 @@ async function setScreen(id) {
 }
 
 let studyCleanup = null;
-async function studyScreen(id) {
+async function studyScreen(id, opt) {
   const set = await db.get('sets', id);
   if (!set) return notFound();
   const original = await db.list('cards', id);
-  let order = [...original];
-  let i = 0, flipped = false, shuffled = false, backFirst = false;
+  let shuffled = opt === 'shuffle';
+  let order = shuffled ? srs.shuffle(original) : [...original];
+  let i = 0, flipped = false, backFirst = false;
 
   app.innerHTML = `
-    ${header({ title: set.name, back: `#/set/${id}`, crumbs: [{ label: 'Studying', href: `#/set/${id}` }] })}
+    ${header({ title: set.name, back: `#/set/${id}`, crumbs: [{ label: shuffled ? 'Studying, shuffled' : 'Studying', href: `#/set/${id}` }] })}
     <main class="content study">
       <div class="study-progress"><span id="pos"></span><div class="bar"><div id="bar-fill"></div></div></div>
       <div class="flip-wrap" id="flip" tabindex="0" role="button" aria-label="Flip card">
@@ -574,7 +596,7 @@ async function studyScreen(id) {
         <button class="btn" id="next" aria-label="Next card">Next ›</button>
       </div>
       <div class="study-options">
-        <button class="chip" id="shuffle" aria-pressed="false">Shuffle</button>
+        <button class="chip" id="shuffle" aria-pressed="${shuffled}">Shuffle</button>
         <button class="chip" id="side" aria-pressed="false">Back first</button>
         <button class="chip" id="restart">Restart</button>
       </div>
@@ -618,7 +640,7 @@ async function studyScreen(id) {
     show();
   };
   const restart = () => {
-    order = shuffled ? [...original].sort(() => Math.random() - 0.5) : [...original];
+    order = shuffled ? srs.shuffle(original) : [...original];
     i = 0; flipped = false; show();
   };
 
@@ -653,6 +675,121 @@ async function studyScreen(id) {
   document.addEventListener('keydown', onKey);
   studyCleanup = () => document.removeEventListener('keydown', onKey);
   show();
+}
+
+// "today", "tomorrow", "in 5 days", or a date.
+function dayLabel(t) {
+  const start = (d) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime(); };
+  const days = Math.round((start(t) - start(Date.now())) / 86400000);
+  if (days <= 0) return 'today';
+  if (days === 1) return 'tomorrow';
+  if (days < 7) return `in ${days} days`;
+  return `on ${new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+}
+
+// Spaced repetition: show a card, reveal the answer, rate how well you knew it.
+async function reviewScreen(id) {
+  const set = await db.get('sets', id);
+  if (!set) return notFound();
+  const cards = await db.list('cards', id);
+  const progress = await db.getProgress(cards.map((c) => c.id));
+  const queue = srs.buildQueue(cards, progress);
+  const total = queue.length;
+  let current = null, revealed = false, reviewed = 0, again = 0;
+
+  app.innerHTML = `
+    ${header({ title: set.name, back: `#/set/${id}`, crumbs: [{ label: 'Review', href: `#/set/${id}` }] })}
+    <main class="content study">
+      <div class="study-progress"><span id="pos"></span><div class="bar"><div id="bar-fill"></div></div></div>
+      <div class="flip-wrap" id="flip" tabindex="0" role="button" aria-label="Show answer">
+        <div class="flip-card">
+          <div class="face front"><span class="side-label">Front<span id="tag"></span></span><p id="face-a"></p></div>
+          <div class="face back"><span class="side-label">Back</span><p id="face-b"></p></div>
+        </div>
+      </div>
+      <p class="hint" id="hint">Think of the answer, then tap the card or Show answer</p>
+      <div class="study-controls single" id="reveal-row"><button class="btn primary" id="reveal">Show answer</button></div>
+      <div class="rate-row" id="rate-row" hidden>
+        ${srs.RATINGS.map((r, n) => `<button class="btn rate rate-${r}" data-rate="${r}" aria-keyshortcuts="${n + 1}">
+          <span class="rate-name">${r[0].toUpperCase() + r.slice(1)}</span><span class="rate-when" id="when-${r}"></span></button>`).join('')}
+      </div>
+      <div class="done" id="done" hidden></div>
+    </main>`;
+
+  const $ = (s) => document.getElementById(s);
+  const flipEl = $('flip');
+  const finish = () => {
+    for (const el of [flipEl, $('hint'), $('reveal-row'), $('rate-row')]) el.hidden = true;
+    $('pos').textContent = total ? `${total} / ${total}` : '';
+    $('bar-fill').style.width = '100%';
+    const left = cards.map((c) => progress.get(c.id)).filter((p) => p && !srs.isNew(p));
+    const next = Math.min(...left.map((p) => p.due));
+    const moreNew = cards.filter((c) => srs.isNew(progress.get(c.id))).length;
+    $('done').hidden = false;
+    $('done').innerHTML = total
+      ? `<p>🎉 Session done: ${plural(reviewed, 'review')}${again ? `, ${again} to keep practicing` : ''}.</p>
+         <p class="muted">${Number.isFinite(next) ? `Next review ${dayLabel(next)}.` : ''}${moreNew ? ` ${plural(moreNew, 'new card')} left for next time.` : ''}</p>
+         <a class="btn primary" href="#/set/${id}">Back to set</a>`
+      : `<p>Nothing to review right now.</p>
+         <p class="muted">${Number.isFinite(next) ? `Next review ${dayLabel(next)}.` : 'Add some cards first.'}</p>
+         <a class="btn primary" href="#/set/${id}">Back to set</a>`;
+  };
+  const showNext = () => {
+    if (!queue.length) return finish();
+    current = queue.shift();
+    revealed = false;
+    flipEl.classList.add('no-anim');
+    flipEl.classList.remove('flipped');
+    void flipEl.offsetWidth;
+    flipEl.classList.remove('no-anim');
+    $('face-a').textContent = current.front;
+    $('face-b').textContent = current.back;
+    const p = progress.get(current.id);
+    $('tag').textContent = srs.isNew(p) ? ' · new' : '';
+    const done = total - queue.length - 1;
+    $('pos').textContent = `${queue.length + 1} left`;
+    $('bar-fill').style.width = `${(done / Math.max(total, 1)) * 100}%`;
+    $('reveal-row').hidden = false;
+    $('rate-row').hidden = true;
+    $('hint').hidden = false;
+    flipEl.setAttribute('aria-label', 'Show answer');
+  };
+  const reveal = () => {
+    if (!current || revealed) return;
+    revealed = true;
+    flipEl.classList.add('flipped');
+    const now = Date.now();
+    for (const r of srs.RATINGS) $(`when-${r}`).textContent = srs.formatInterval(srs.schedule(progress.get(current.id), r, now), now);
+    $('reveal-row').hidden = true;
+    $('rate-row').hidden = false;
+    $('hint').hidden = true;
+  };
+  const rate = async (r) => {
+    if (!current || !revealed) return;
+    const card = current;
+    current = null;
+    const next = srs.schedule(progress.get(card.id), r);
+    progress.set(card.id, { ...progress.get(card.id), ...next });
+    reviewed++;
+    if (r === 'again') {
+      again++;
+      queue.splice(Math.min(3, queue.length), 0, card); // see it again after a few cards
+    }
+    showNext();
+    await db.saveProgress(card.id, id, next);
+  };
+
+  flipEl.onclick = reveal;
+  $('reveal').onclick = reveal;
+  app.querySelectorAll('[data-rate]').forEach((b) => (b.onclick = () => rate(b.dataset.rate)));
+  const onKey = (e) => {
+    if (document.querySelector('.overlay')) return;
+    if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); reveal(); }
+    else if (revealed && /^[1-4]$/.test(e.key)) rate(srs.RATINGS[+e.key - 1]);
+  };
+  document.addEventListener('keydown', onKey);
+  studyCleanup = () => document.removeEventListener('keydown', onKey);
+  showNext();
 }
 
 function notFound() {
@@ -699,13 +836,14 @@ function importData() {
 async function route({ keepScroll = false } = {}) {
   closeActiveOverlay?.(); // a sheet never outlives its screen
   if (studyCleanup) { studyCleanup(); studyCleanup = null; }
-  const [, screen, id] = (location.hash.replace(/^#/, '') || '/').split('/');
+  const [, screen, id, opt] = (location.hash.replace(/^#/, '') || '/').split('/');
   try {
     if (!screen) await homeScreen();
     else if (screen === 'class') await classScreen(id);
     else if (screen === 'folder') await folderScreen(id);
     else if (screen === 'set') await setScreen(id);
-    else if (screen === 'study') await studyScreen(id);
+    else if (screen === 'study') await studyScreen(id, opt);
+    else if (screen === 'review') await reviewScreen(id);
     else notFound();
   } catch (e) {
     console.error(e);

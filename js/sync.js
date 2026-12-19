@@ -356,8 +356,16 @@ export function syncNow() {
 
 // ---------- scheduling ----------
 let pushTimer = null;
+// Bump when the app starts syncing a new kind of record, so each device re-reads everything once
+// (rows of that kind that were skipped by an older version get picked up).
+const SYNC_KINDS_VERSION = '2'; // 2: reviews
+
 export function start() {
   if (!configured) return;
+  if (localStorage.getItem('notecards.syncKinds') !== SYNC_KINDS_VERSION) {
+    localStorage.removeItem(CURSOR_KEY);
+    localStorage.setItem('notecards.syncKinds', SYNC_KINDS_VERSION);
+  }
   if (isSignedIn()) {
     setStatus({ state: 'synced' });
     if (session().user.username === undefined) loadUsername();

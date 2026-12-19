@@ -7,13 +7,18 @@
 create table if not exists public.records (
   user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
   id text not null,
-  kind text not null check (kind in ('classes', 'folders', 'sets', 'cards')),
+  kind text not null,                  -- allowed values: see records_kind_check below
   data jsonb not null,
   updated_at bigint not null,          -- client edit time (ms); newest edit wins
   deleted boolean not null default false,
   server_updated_at timestamptz not null default clock_timestamp(),  -- pull cursor
   primary key (user_id, id)
 );
+
+-- Kinds of rows the app syncs (reviews = spaced-repetition progress, one per card).
+alter table public.records drop constraint if exists records_kind_check;
+alter table public.records add constraint records_kind_check
+  check (kind in ('classes', 'folders', 'sets', 'cards', 'reviews'));
 
 create index if not exists records_user_changes on public.records (user_id, server_updated_at);
 

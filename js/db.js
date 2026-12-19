@@ -7,14 +7,17 @@
 //   marks them clean. Remote changes come in through applyRemote() (newest updatedAt wins).
 
 const DB_NAME = 'notecards';
-const DB_VERSION = 1;
+const DB_VERSION = 2; // 2: adds the reviews store
 
 // store name -> { parent field, child store }
 export const KINDS = {
   classes: { parentKey: null, child: 'folders' },
   folders: { parentKey: 'classId', child: 'sets' },
   sets: { parentKey: 'folderId', child: 'cards' },
-  cards: { parentKey: 'setId', child: null },
+  cards: { parentKey: 'setId', child: 'reviews' },
+  // Spaced-repetition progress, one per card, kept apart from the card so reviewing on one device
+  // never overwrites an edit to the card's text made on another. id = 'r:' + cardId.
+  reviews: { parentKey: 'cardId', child: null },
 };
 const STORES = Object.keys(KINDS);
 
@@ -32,7 +35,12 @@ function open() {
         if (parentKey) store.createIndex(parentKey, parentKey);
       }
     };
-    req.onsuccess = () => resolve(req.result);
+    req.onsuccess = () => {
+      const db = req.result;
+      // A newer version of the app (in another tab) wants to upgrade the database: get out of its way.
+      db.onversionchange = () => { db.close(); location.reload(); };
+      resolve(db);
+    };
     req.onerror = () => reject(req.error);
   });
   return dbPromise;
@@ -165,6 +173,51 @@ export async function importAll(data) {
   await done(tx);
   notify();
   return n;
+}
+
+// ---------- review progress ----------
+export const reviewId = (cardId) => `r:${cardId}`;
+
+// Map of cardId -> progress for the given cards (cards never reviewed are left out).
+export async function getProgress(cardIds) {
+  const db = await open();
+  const store = db.transaction('reviews').objectStore('reviews');
+  const out = new Map();
+  for (const cardId of cardIds) {
+    const r = await reqP(store.get(reviewId(cardId)));
+    if (live(r)) out.set(cardId, r);
+  }
+  return out;
+}
+
+export async function saveProgress(cardId, setId, progress) {
+  const db = await open();
+  const tx = db.transaction('reviews', 'readwrite');
+  const store = tx.objectStore('reviews');
+  const id = reviewId(cardId);
+  const existing = await reqP(store.get(id));
+  const now = stamp();
+  const { id: _i, cardId: _c, setId: _s, createdAt: _ca, updatedAt: _u, order: _o, deleted: _d, dirty: _dt, ...fields } = progress;
+  store.put({
+    ...(existing || { createdAt: now, order: now }),
+    ...fields, id, cardId, setId, updatedAt: now, deleted: false, dirty: 1,
+  });
+  await done(tx);
+  notify();
+}
+
+// Forget all progress for a set's cards (the "Reset progress" option).
+export async function resetProgress(cardIds) {
+  const db = await open();
+  const tx = db.transaction('reviews', 'readwrite');
+  const store = tx.objectStore('reviews');
+  const now = stamp();
+  for (const cardId of cardIds) {
+    const r = await reqP(store.get(reviewId(cardId)));
+    if (live(r)) store.put({ ...r, deleted: true, updatedAt: now, dirty: 1 });
+  }
+  await done(tx);
+  notify();
 }
 
 // ---------- used by sync.js ----------
