@@ -1,6 +1,6 @@
 // Offline support: serve the app shell from cache, refresh it in the background.
 // Bump VERSION when shipping changes so old caches are cleared.
-const VERSION = 'v9';
+const VERSION = 'v10';
 const CACHE = `notecards-${VERSION}`;
 const SHELL = [
   './',

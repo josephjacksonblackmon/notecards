@@ -590,49 +590,71 @@ async function quizScreen(id, mode) {
 }
 
 // Flip-card study of any list of cards (your own set, or someone's public set).
+// Swipe right (or tap ✓ / press →) to mark a card Correct, left (✗ / ←) for Incorrect; either moves on.
 function studyView({ title, back, cards: original, shuffle: startShuffled }) {
   let shuffled = !!startShuffled;
-  let order = shuffled ? srs.shuffle(original) : [...original];
-  let i = 0, flipped = false, backFirst = false;
+  let deck = original;              // the cards this round is about (all, or just the ones marked incorrect)
+  let order = [], i = 0, flipped = false, backFirst = false, busy = false;
+  let marks = new Map();            // cardId -> 'correct' | 'incorrect', for this round
+  let history = [];                 // card ids in the order they were marked, for Undo
 
   app.innerHTML = `
     ${header({ title, back, crumbs: [{ label: shuffled ? 'Studying, shuffled' : 'Studying', href: back }] })}
     <main class="content study">
-      <div class="study-progress"><span id="pos"></span><div class="bar"><div id="bar-fill"></div></div></div>
+      <div class="study-progress">
+        <span id="pos"></span><div class="bar"><div id="bar-fill"></div></div>
+        <span class="tally"><span class="tally-bad" id="n-bad" aria-label="Incorrect">✗ 0</span><span class="tally-good" id="n-good" aria-label="Correct">✓ 0</span></span>
+      </div>
       <div class="flip-wrap" id="flip" tabindex="0" role="button" aria-label="Flip card">
         <div class="flip-card">
           <div class="face front"><span class="side-label" id="label-a"></span><p id="face-a"></p></div>
           <div class="face back"><span class="side-label" id="label-b"></span><p id="face-b"></p></div>
         </div>
+        <div class="swipe-stamp" id="stamp" aria-hidden="true"></div>
       </div>
-      <p class="hint">Tap card to flip · swipe or use arrows to move</p>
+      <p class="hint">Tap to flip · swipe right if you got it, left if you didn't</p>
       <div class="study-controls">
-        <button class="btn" id="prev" aria-label="Previous card">‹ Prev</button>
+        <button class="btn mark-bad" id="bad" aria-label="Mark incorrect" aria-keyshortcuts="ArrowLeft">✗ Incorrect</button>
         <button class="btn primary" id="flip-btn">Flip</button>
-        <button class="btn" id="next" aria-label="Next card">Next ›</button>
+        <button class="btn mark-good" id="good" aria-label="Mark correct" aria-keyshortcuts="ArrowRight">✓ Correct</button>
       </div>
+      <div class="done" id="done" hidden></div>
       <div class="study-options">
+        <button class="chip" id="undo" disabled aria-keyshortcuts="Backspace">↶ Undo</button>
         <button class="chip" id="shuffle" aria-pressed="${shuffled}">Shuffle</button>
         <button class="chip" id="side" aria-pressed="false">Back first</button>
         <button class="chip" id="restart">Restart</button>
-      </div>
-      <div class="done" id="done" hidden>
-        <p>🎉 You went through all ${plural(original.length, 'card')}.</p>
-        <button class="btn primary" id="again">Study again</button>
       </div>
     </main>`;
 
   const $ = (s) => document.getElementById(s);
   const flipEl = $('flip');
+  const stamp = $('stamp');
+  const count = (m) => [...marks.values()].filter((v) => v === m).length;
+
+  const resetCardPosition = (animate) => {
+    flipEl.classList.toggle('dragging', !animate);
+    flipEl.style.transform = '';
+    stamp.style.opacity = 0;
+  };
+  const hideAnswerInstantly = () => {
+    flipped = false;
+    flipEl.classList.add('no-anim');
+    flipEl.classList.remove('flipped');
+    void flipEl.offsetWidth;
+    flipEl.classList.remove('no-anim');
+  };
+
   const show = () => {
     const finished = i >= order.length;
+    for (const el of [flipEl, document.querySelector('.study-controls'), document.querySelector('.hint')]) el.hidden = finished;
     $('done').hidden = !finished;
-    flipEl.hidden = finished;
-    document.querySelector('.study-controls').hidden = finished;
-    document.querySelector('.hint').hidden = finished;
-    $('pos').textContent = finished ? `${order.length} / ${order.length}` : `${i + 1} / ${order.length}`;
-    $('bar-fill').style.width = `${(Math.min(i + (finished ? 0 : 1), order.length) / order.length) * 100}%`;
-    if (finished) return;
+    $('n-good').textContent = `✓ ${count('correct')}`;
+    $('n-bad').textContent = `✗ ${count('incorrect')}`;
+    $('undo').disabled = !history.length;
+    $('pos').textContent = `${Math.min(i + 1, order.length)} / ${order.length}`;
+    $('bar-fill').style.width = `${(i / order.length) * 100}%`;
+    if (finished) return finish();
     const c = order[i];
     const [a, b] = backFirst ? [c.back, c.front] : [c.front, c.back];
     $('label-a').textContent = backFirst ? 'Back' : 'Front';
@@ -640,57 +662,134 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
     $('face-a').textContent = a;
     $('face-b').textContent = b;
     flipEl.classList.toggle('flipped', flipped);
-    $('prev').disabled = i === 0;
   };
-  const flip = () => { flipped = !flipped; flipEl.classList.toggle('flipped', flipped); };
-  const move = (d) => {
-    const ni = i + d;
-    if (ni < 0 || ni > order.length) return;
-    // Hide the answer before the new card's text appears.
-    flipped = false;
-    flipEl.classList.add('no-anim');
-    flipEl.classList.remove('flipped');
-    void flipEl.offsetWidth;
-    flipEl.classList.remove('no-anim');
-    i = ni;
+
+  const finish = () => {
+    const good = count('correct'), bad = count('incorrect');
+    const wrong = order.filter((c) => marks.get(c.id) === 'incorrect');
+    $('done').innerHTML = `
+      <p class="quiz-result">${bad ? '' : '🎉 '}${good} of ${order.length} correct</p>
+      <div class="result-split"><span class="tally-good">✓ ${good} correct</span><span class="tally-bad">✗ ${bad} incorrect</span></div>
+      ${wrong.length ? `<h2 class="missed-title">Marked incorrect</h2>
+        <ul class="cards missed">${wrong.map((c) => `
+          <li class="card-row readonly">
+            <div class="card-side"><span class="side-label">Front</span><p>${esc(c.front)}</p></div>
+            <div class="card-side"><span class="side-label">Back</span><p>${esc(c.back)}</p></div>
+          </li>`).join('')}</ul>` : ''}
+      <div class="quiz-buttons single">
+        ${wrong.length ? `<button class="btn primary" id="again-wrong">Study ${plural(wrong.length, 'incorrect card')} again</button>` : ''}
+        <button class="btn${wrong.length ? '' : ' primary'}" id="again">Study all again</button>
+        <a class="btn" href="${back}">Back to set</a>
+      </div>`;
+    $('again-wrong')?.addEventListener('click', () => startRound(wrong));
+    $('again').onclick = () => startRound(original);
+  };
+
+  const startRound = (cards) => {
+    deck = cards;
+    order = shuffled ? srs.shuffle(deck) : [...deck];
+    i = 0; marks = new Map(); history = [];
+    hideAnswerInstantly();
+    resetCardPosition(false);
     show();
   };
-  const restart = () => {
-    order = shuffled ? srs.shuffle(original) : [...original];
-    i = 0; flipped = false; show();
+
+  const flip = () => { if (busy) return; flipped = !flipped; flipEl.classList.toggle('flipped', flipped); };
+
+  // Marks the current card and moves on. The card flies off to the side it was marked.
+  const mark = (result) => {
+    if (busy || i >= order.length) return;
+    busy = true;
+    const dir = result === 'correct' ? 1 : -1;
+    showStamp(dir, 1);
+    flipEl.classList.remove('dragging');
+    flipEl.style.transform = `translateX(${dir * 120}%) rotate(${dir * 14}deg)`;
+    const c = order[i];
+    marks.set(c.id, result);
+    history.push(c.id);
+    setTimeout(() => {
+      i++;
+      hideAnswerInstantly();
+      resetCardPosition(false);
+      show();
+      busy = false;
+    }, 220);
   };
 
-  flipEl.onclick = flip;
-  $('flip-btn').onclick = flip;
-  $('prev').onclick = () => move(-1);
-  $('next').onclick = () => move(1);
-  $('restart').onclick = restart;
-  $('again').onclick = restart;
-  $('shuffle').onclick = (e) => { shuffled = !shuffled; e.target.setAttribute('aria-pressed', shuffled); restart(); };
-  $('side').onclick = (e) => { backFirst = !backFirst; e.target.setAttribute('aria-pressed', backFirst); flipped = false; show(); };
+  const undo = () => {
+    if (busy || !history.length) return;
+    const id = history.pop();
+    marks.delete(id);
+    i = order.findIndex((c) => c.id === id);
+    hideAnswerInstantly();
+    resetCardPosition(false);
+    show();
+  };
 
-  // Swipe left/right on the card.
-  let sx = null, sy = null;
-  flipEl.addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
-  flipEl.addEventListener('touchend', (e) => {
-    if (sx === null) return;
-    const dx = e.changedTouches[0].clientX - sx, dy = e.changedTouches[0].clientY - sy;
-    sx = null;
-    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy)) {
-      e.preventDefault(); // don't also flip
-      move(dx < 0 ? 1 : -1);
-    }
+  const showStamp = (dir, opacity) => {
+    stamp.textContent = dir > 0 ? '✓ Correct' : '✗ Incorrect';
+    stamp.className = `swipe-stamp ${dir > 0 ? 'good' : 'bad'}`;
+    stamp.style.opacity = opacity;
+  };
+
+  // Drag the card with a finger (or mouse). Far enough left/right marks it; otherwise it springs back.
+  let drag = null, suppressClick = false;
+  flipEl.addEventListener('pointerdown', (e) => {
+    if (busy || e.button > 0) return;
+    drag = { x: e.clientX, y: e.clientY, t: performance.now(), dx: 0, active: false, id: e.pointerId };
   });
+  flipEl.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+    if (!drag.active) {
+      if (Math.abs(dx) < 8 || Math.abs(dx) < Math.abs(dy)) {
+        if (Math.abs(dy) > 12) drag = null; // it's a vertical scroll, leave it alone
+        return;
+      }
+      drag.active = true;
+      try { flipEl.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
+      flipEl.classList.add('dragging');
+    }
+    drag.dx = dx;
+    flipEl.style.transform = `translateX(${dx}px) rotate(${dx / 22}deg)`;
+    showStamp(dx, Math.min(1, Math.abs(dx) / 90));
+  });
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const { dx, active, t } = drag;
+    drag = null;
+    if (!active) return;
+    suppressClick = true; // the click that follows a drag shouldn't flip the card
+    setTimeout(() => (suppressClick = false), 0);
+    const speed = Math.abs(dx) / Math.max(1, performance.now() - t); // px per ms
+    const width = flipEl.offsetWidth || 300;
+    if (Math.abs(dx) > width * 0.28 || (Math.abs(dx) > 40 && speed > 0.6)) mark(dx > 0 ? 'correct' : 'incorrect');
+    else resetCardPosition(true);
+  };
+  flipEl.addEventListener('pointerup', endDrag);
+  flipEl.addEventListener('pointercancel', (e) => { if (drag?.active) resetCardPosition(true); drag = null; });
+
+  flipEl.onclick = () => { if (!suppressClick) flip(); };
+  $('flip-btn').onclick = flip;
+  $('good').onclick = () => mark('correct');
+  $('bad').onclick = () => mark('incorrect');
+  $('undo').onclick = undo;
+  $('restart').onclick = () => startRound(original);
+  $('shuffle').onclick = (e) => { shuffled = !shuffled; e.target.setAttribute('aria-pressed', shuffled); startRound(deck); };
+  $('side').onclick = (e) => { backFirst = !backFirst; e.target.setAttribute('aria-pressed', backFirst); hideAnswerInstantly(); show(); };
 
   const onKey = (e) => {
     if (document.querySelector('.overlay')) return;
-    if (e.key === ' ' || e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') { e.preventDefault(); flip(); }
-    else if (e.key === 'ArrowRight') move(1);
-    else if (e.key === 'ArrowLeft') move(-1);
+    if (e.key === ' ' || e.key === 'Enter' || e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+      if (i >= order.length) return; // let Enter press the focused button on the results screen
+      e.preventDefault(); flip();
+    } else if (e.key === 'ArrowRight') mark('correct');
+    else if (e.key === 'ArrowLeft') mark('incorrect');
+    else if (e.key === 'Backspace' || (e.key === 'z' && (e.metaKey || e.ctrlKey))) { e.preventDefault(); undo(); }
   };
   document.addEventListener('keydown', onKey);
   studyCleanup = () => document.removeEventListener('keydown', onKey);
-  show();
+  startRound(original);
 }
 
 // "today", "tomorrow", "in 5 days", or a date.

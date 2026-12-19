@@ -319,3 +319,22 @@ a.icon-btn { display: inline-flex; align-items: center; justify-content: center;
   .set-actions { grid-template-columns: repeat(4, auto); }
   .set-actions .btn:nth-child(4) { grid-column: auto; }
 }
+
+/* ---------- study: swipe to mark correct / incorrect ---------- */
+.flip-wrap { position: relative; transition: transform .22s ease-out; will-change: transform; }
+.flip-wrap.dragging { transition: none; }
+.swipe-stamp { position: absolute; top: 18px; padding: 4px 12px; border: 3px solid; border-radius: 10px; font-size: 20px; font-weight: 800;
+  letter-spacing: .02em; opacity: 0; pointer-events: none; background: var(--surface); z-index: 2; }
+.swipe-stamp.good { left: 18px; color: #12b76a; transform: rotate(-10deg); }
+.swipe-stamp.bad { right: 18px; color: var(--danger); transform: rotate(10deg); }
+.tally { display: flex; gap: 10px; font-weight: 600; }
+.tally-good { color: #067647; }
+.tally-bad { color: var(--danger); }
+@media (prefers-color-scheme: dark) { .tally-good, .swipe-stamp.good { color: #47cd89; } }
+.btn.mark-good { color: #067647; }
+.btn.mark-bad { color: var(--danger); }
+@media (prefers-color-scheme: dark) { .btn.mark-good { color: #47cd89; } }
+.result-split { display: flex; justify-content: center; gap: 18px; font-weight: 600; margin-bottom: 14px; }
+#done:not([hidden]) { width: 100%; max-width: 560px; text-align: left; }
+.study-controls .btn { white-space: nowrap; padding: 0 6px; }
+.btn.mark-good, .btn.mark-bad { font-size: 15px; }
