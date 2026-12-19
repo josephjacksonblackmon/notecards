@@ -486,6 +486,25 @@ async function folderScreen(id) {
   });
 }
 
+// ---------- stars ----------
+// A star is a field on the card (starred: true), so it syncs like any edit.
+// "Starred only" is remembered per set on this device and limits Study, Shuffle and Quiz.
+const starOnlyKey = (setId) => `notecards.starOnly.${setId}`;
+const starOnly = (setId) => localStorage.getItem(starOnlyKey(setId)) === '1';
+function setStarOnly(setId, on) {
+  if (on) localStorage.setItem(starOnlyKey(setId), '1');
+  else localStorage.removeItem(starOnlyKey(setId));
+}
+// The cards to study: the starred ones when "Starred only" is on and there are any.
+function studyCards(setId, cards) {
+  const starred = cards.filter((c) => c.starred);
+  return starOnly(setId) && starred.length ? starred : cards;
+}
+async function setStarred(cardId, starred) {
+  await db.update('cards', cardId, { starred: !!starred });
+}
+const starIcon = (on) => (on ? '★' : '☆');
+
 async function setScreen(id) {
   const a = await ancestry('sets', id);
   if (!a) return notFound();
@@ -502,11 +521,17 @@ async function setScreen(id) {
     : Number.isFinite(nextDue) ? `All caught up. Next review ${dayLabel(nextDue)}.` : '';
   const parentHref = a.chain[a.chain.length - 2]?.href || '#/';
   const dis = (on) => (on ? '' : 'disabled" aria-disabled="true');
+  const starredCount = cards.filter((c) => c.starred).length;
+  const onlyStarred = starOnly(id) && starredCount > 0;
   app.innerHTML = `
     ${header({ title: set.name, back: parentHref, crumbs: a.chain.slice(0, -1) })}
     <main class="content">
       <div class="set-bar">
         <span>${plural(cards.length, 'card')}</span>
+        ${cards.length ? `<div class="star-filter">
+          <button class="chip star-chip" id="star-only" aria-pressed="${onlyStarred}"${starredCount ? '' : ' disabled'}>★ Starred only <span id="star-count">(${starredCount})</span></button>
+          <span class="muted small" id="star-note">${onlyStarred ? `Study, Shuffle and Quiz use your ${plural(starredCount, 'starred card')}.` : starredCount ? '' : 'Tap ☆ on a card to star it.'}</span>
+        </div>` : ''}
         <div class="set-actions">
           <a class="btn ${dis(cards.length)}" href="#/study/${id}">Study</a>
           <a class="btn ${dis(cards.length)}" href="#/study/${id}/shuffle">Shuffle</a>
@@ -521,9 +546,10 @@ async function setScreen(id) {
       </div>
       ${reviewNote ? `<p class="review-note">${esc(reviewNote)}${progress.size ? ' · <button class="link-btn inline" id="reset-progress">Reset progress</button>' : ''}</p>` : ''}
       ${cards.length ? `<ul class="cards">${cards.map((c) => `
-        <li class="card-row" data-card="${c.id}" tabindex="0" role="button" aria-label="Edit card">
+        <li class="card-row${c.starred ? ' starred' : ''}" data-card="${c.id}" tabindex="0" role="button" aria-label="Edit card">
           <div class="card-side"><span class="side-label">Front</span><p>${esc(c.front)}</p></div>
           <div class="card-side"><span class="side-label">Back</span><p>${esc(c.back)}</p></div>
+          <button class="row-star" data-star="${c.id}" aria-pressed="${!!c.starred}" aria-label="${c.starred ? 'Unstar card' : 'Star card'}">${starIcon(c.starred)}</button>
         </li>`).join('')}</ul>`
         : '<div class="empty"><p>No cards yet. Add your first card with a front (question/term) and a back (answer/definition).</p></div>'}
     </main>
@@ -557,7 +583,33 @@ async function setScreen(id) {
       route();
     }
   };
-  document.getElementById('quiz').onclick = () => pickQuiz(cards, `#/quiz/${id}`);
+  document.getElementById('quiz').onclick = () => pickQuiz(studyCards(id, cards), `#/quiz/${id}`, cards);
+  const refreshStarUi = () => {
+    const n = cards.filter((c) => c.starred).length;
+    const chip = document.getElementById('star-only');
+    if (!chip) return;
+    if (!n && starOnly(id)) setStarOnly(id, false);
+    const on = starOnly(id) && n > 0;
+    chip.disabled = !n;
+    chip.setAttribute('aria-pressed', on);
+    document.getElementById('star-count').textContent = `(${n})`;
+    document.getElementById('star-note').textContent = on ? `Study, Shuffle and Quiz use your ${plural(n, 'starred card')}.` : n ? '' : 'Tap ☆ on a card to star it.';
+  };
+  document.getElementById('star-only')?.addEventListener('click', () => { setStarOnly(id, !starOnly(id)); refreshStarUi(); });
+  app.querySelectorAll('[data-star]').forEach((btn) => {
+    btn.onclick = async (e) => {
+      e.stopPropagation(); // don't open the edit menu
+      const c = cards.find((x) => x.id === btn.dataset.star);
+      c.starred = !c.starred;
+      btn.textContent = starIcon(c.starred);
+      btn.setAttribute('aria-pressed', c.starred);
+      btn.setAttribute('aria-label', c.starred ? 'Unstar card' : 'Star card');
+      btn.closest('.card-row').classList.toggle('starred', c.starred);
+      refreshStarUi();
+      await setStarred(c.id, c.starred);
+    };
+    btn.onkeydown = (e) => e.stopPropagation();
+  });
   document.getElementById('visibility').onclick = async () => {
     if (await setVisibility(set, !set.public)) route({ keepScroll: true });
   };
@@ -577,7 +629,9 @@ let studyCleanup = null;
 async function studyScreen(id, opt) {
   const set = await db.get('sets', id);
   if (!set) return notFound();
-  return studyView({ title: set.name, back: `#/set/${id}`, cards: await db.list('cards', id), shuffle: opt === 'shuffle' });
+  const all = await db.list('cards', id);
+  const cards = studyCards(id, all);
+  return studyView({ title: set.name, back: `#/set/${id}`, cards, shuffle: opt === 'shuffle', starredOnly: cards !== all, onStar: setStarred });
 }
 
 async function quizScreen(id, mode) {
@@ -585,13 +639,15 @@ async function quizScreen(id, mode) {
   if (!set) return notFound();
   if (mode !== 'type' && mode !== 'choice') { go(`#/set/${id}`); return; }
   const cards = await db.list('cards', id);
-  if (!quiz.quizzable(cards).length || (mode === 'choice' && quiz.distinctAnswers(cards) < 2)) { go(`#/set/${id}`); return; }
-  return quizView({ title: set.name, back: `#/set/${id}`, cards, mode });
+  const asked = studyCards(id, cards);
+  if (!quiz.quizzable(asked).length || (mode === 'choice' && quiz.distinctAnswers(cards) < 2)) { go(`#/set/${id}`); return; }
+  // Questions from the starred cards when "Starred only" is on; wrong answers from the whole set.
+  return quizView({ title: set.name, back: `#/set/${id}`, cards, questions: asked, mode, starredOnly: asked !== cards });
 }
 
 // Flip-card study of any list of cards (your own set, or someone's public set).
 // Swipe right (or tap ✓ / press →) to mark a card Correct, left (✗ / ←) for Incorrect; either moves on.
-function studyView({ title, back, cards: original, shuffle: startShuffled }) {
+function studyView({ title, back, cards: original, shuffle: startShuffled, starredOnly = false, onStar = null }) {
   let shuffled = !!startShuffled;
   let deck = original;              // the cards this round is about (all, or just the ones marked incorrect)
   let order = [], i = 0, flipped = false, backFirst = false, busy = false;
@@ -599,7 +655,7 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
   let history = [];                 // card ids in the order they were marked, for Undo
 
   app.innerHTML = `
-    ${header({ title, back, crumbs: [{ label: shuffled ? 'Studying, shuffled' : 'Studying', href: back }] })}
+    ${header({ title, back, crumbs: [{ label: `${shuffled ? 'Studying, shuffled' : 'Studying'}${starredOnly ? ' · ★ starred' : ''}`, href: back }] })}
     <main class="content study">
       <div class="study-progress">
         <span id="pos"></span><div class="bar"><div id="bar-fill"></div></div>
@@ -611,6 +667,7 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
           <div class="face back"><span class="side-label" id="label-b"></span><p id="face-b"></p></div>
         </div>
         <div class="swipe-stamp" id="stamp" aria-hidden="true"></div>
+        ${onStar ? '<button class="card-star" id="star" aria-pressed="false" aria-label="Star card" aria-keyshortcuts="S">☆</button>' : ''}
       </div>
       <p class="hint">Tap to flip · swipe right if you got it, left if you didn't</p>
       <div class="study-controls">
@@ -662,6 +719,25 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
     $('face-a').textContent = a;
     $('face-b').textContent = b;
     flipEl.classList.toggle('flipped', flipped);
+    showStar();
+  };
+
+  const showStar = () => {
+    const btn = $('star');
+    if (!btn || i >= order.length) return;
+    const on = !!order[i].starred;
+    btn.textContent = starIcon(on);
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-pressed', on);
+    btn.setAttribute('aria-label', on ? 'Unstar card' : 'Star card');
+  };
+  const toggleStar = async () => {
+    if (!onStar || busy || i >= order.length) return;
+    const c = order[i];
+    c.starred = !c.starred;
+    showStar();
+    toast(c.starred ? '★ Starred' : 'Star removed');
+    await onStar(c.id, c.starred);
   };
 
   const finish = () => {
@@ -670,6 +746,7 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
     $('done').innerHTML = `
       <p class="quiz-result">${bad ? '' : '🎉 '}${good} of ${order.length} correct</p>
       <div class="result-split"><span class="tally-good">✓ ${good} correct</span><span class="tally-bad">✗ ${bad} incorrect</span></div>
+      ${wrong.length && onStar ? `<div class="star-wrong-row"><button class="btn" id="star-wrong">${wrong.every((c) => c.starred) ? '★ All starred' : `★ Star ${wrong.length === 1 ? 'this card' : `these ${wrong.length}`}`}</button></div>` : ''}
       ${wrong.length ? `<h2 class="missed-title">Marked incorrect</h2>
         <ul class="cards missed">${wrong.map((c) => `
           <li class="card-row readonly">
@@ -682,6 +759,13 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
         <a class="btn" href="${back}">Back to set</a>
       </div>`;
     $('again-wrong')?.addEventListener('click', () => startRound(wrong));
+    $('star-wrong')?.addEventListener('click', async (e) => {
+      const toStar = wrong.filter((c) => !c.starred);
+      for (const c of toStar) { c.starred = true; await onStar(c.id, true); }
+      e.target.textContent = '★ All starred';
+      e.target.disabled = true;
+      toast(toStar.length ? `Starred ${plural(toStar.length, 'card')}` : 'Already starred');
+    });
     $('again').onclick = () => startRound(original);
   };
 
@@ -735,7 +819,7 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
   // Drag the card with a finger (or mouse). Far enough left/right marks it; otherwise it springs back.
   let drag = null, suppressClick = false;
   flipEl.addEventListener('pointerdown', (e) => {
-    if (busy || e.button > 0) return;
+    if (busy || e.button > 0 || e.target.closest('.card-star')) return;
     drag = { x: e.clientX, y: e.clientY, t: performance.now(), dx: 0, active: false, id: e.pointerId };
   });
   flipEl.addEventListener('pointermove', (e) => {
@@ -769,7 +853,8 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
   flipEl.addEventListener('pointerup', endDrag);
   flipEl.addEventListener('pointercancel', (e) => { if (drag?.active) resetCardPosition(true); drag = null; });
 
-  flipEl.onclick = () => { if (!suppressClick) flip(); };
+  flipEl.onclick = (e) => { if (!suppressClick && !e.target.closest('.card-star')) flip(); };
+  $('star')?.addEventListener('click', (e) => { e.stopPropagation(); toggleStar(); });
   $('flip-btn').onclick = flip;
   $('good').onclick = () => mark('correct');
   $('bad').onclick = () => mark('incorrect');
@@ -786,6 +871,7 @@ function studyView({ title, back, cards: original, shuffle: startShuffled }) {
     } else if (e.key === 'ArrowRight') mark('correct');
     else if (e.key === 'ArrowLeft') mark('incorrect');
     else if (e.key === 'Backspace' || (e.key === 'z' && (e.metaKey || e.ctrlKey))) { e.preventDefault(); undo(); }
+    else if ((e.key === 's' || e.key === 'S') && !e.metaKey && !e.ctrlKey) toggleStar();
   };
   document.addEventListener('keydown', onKey);
   studyCleanup = () => document.removeEventListener('keydown', onKey);
@@ -909,7 +995,7 @@ async function reviewScreen(id) {
 
 // ---------- quizzes ----------
 // Asks which quiz to take, then opens it at `${baseHref}/type` or `${baseHref}/choice`.
-async function pickQuiz(cards, baseHref) {
+async function pickQuiz(cards, baseHref, allCards = cards) {
   const usable = quiz.quizzable(cards);
   if (!usable.length) { await alertDialog('Add cards with both a front and a back to take a quiz.'); return; }
   const mode = await actionSheet('Quiz', [
@@ -917,7 +1003,7 @@ async function pickQuiz(cards, baseHref) {
     { label: 'Multiple choice', value: 'choice' },
   ], `${plural(usable.length, 'question')}, in random order. You'll see your score at the end.`);
   if (!mode) return;
-  if (mode === 'choice' && quiz.distinctAnswers(cards) < 2) {
+  if (mode === 'choice' && quiz.distinctAnswers(allCards) < 2) {
     await alertDialog('Multiple choice needs at least 2 cards with different answers. Try typing the answer instead.');
     return;
   }
@@ -925,8 +1011,9 @@ async function pickQuiz(cards, baseHref) {
 }
 
 // One quiz session. mode: 'type' (type the answer) or 'choice' (multiple choice).
-function quizView({ title, back, cards: allCards, mode }) {
-  const pool = quiz.quizzable(allCards);
+function quizView({ title, back, cards: allCards, questions: asked, mode, starredOnly = false }) {
+  const pool = quiz.quizzable(allCards);            // wrong answers come from the whole set
+  const questionPool = quiz.quizzable(asked || allCards);
   let reverse = false;  // false: show front, answer with back
   let questions, i, score, missed, answered;
   const sides = () => (reverse ? ['back', 'front'] : ['front', 'back']);
@@ -937,7 +1024,7 @@ function quizView({ title, back, cards: allCards, mode }) {
   };
 
   app.innerHTML = `
-    ${header({ title, back, crumbs: [{ label: mode === 'type' ? 'Quiz: type the answer' : 'Quiz: multiple choice', href: back }] })}
+    ${header({ title, back, crumbs: [{ label: `${mode === 'type' ? 'Quiz: type the answer' : 'Quiz: multiple choice'}${starredOnly ? ' · ★ starred' : ''}`, href: back }] })}
     <main class="content study quiz">
       <div class="study-progress"><span id="pos"></span><div class="bar"><div id="bar-fill"></div></div><span id="score" class="quiz-score"></span></div>
       <div id="stage" class="quiz-stage"></div>
@@ -1064,15 +1151,15 @@ function quizView({ title, back, cards: allCards, mode }) {
         </div>
       </div>`;
     $('retry')?.addEventListener('click', () => start(missed));
-    $('again').onclick = () => start(pool);
+    $('again').onclick = () => start(questionPool);
     ($('retry') || $('again')).focus();
   };
 
-  $('restart').onclick = () => start(pool);
+  $('restart').onclick = () => start(questionPool);
   $('reverse')?.addEventListener('click', (e) => {
     reverse = !reverse;
     e.target.setAttribute('aria-pressed', reverse);
-    start(pool);
+    start(questionPool);
   });
   const onKey = (e) => {
     if (document.querySelector('.overlay') || mode !== 'choice') return;
@@ -1081,7 +1168,7 @@ function quizView({ title, back, cards: allCards, mode }) {
   };
   document.addEventListener('keydown', onKey);
   studyCleanup = () => document.removeEventListener('keydown', onKey);
-  start(pool);
+  start(questionPool);
 }
 
 // ---------- public sets ----------

@@ -47,6 +47,8 @@ after each edit, and every minute while the app is open. Newest edit wins.
   `js/quiz.js`; typed answers forgive case, punctuation and small typos) and **Review**
   (spaced repetition, `js/srs.js`).
   Review progress is stored per card as `reviews` records and syncs like everything else.
+- Tap ☆ on a card (in the set or while studying) to star it. **★ Starred only** on the set screen
+  limits Study, Shuffle and Quiz to starred cards; the study results can star the cards you missed.
 - A set can be **Public** or **Private** (default). Public sets are found by username under
   ⌕ on the Folders screen, and can be opened and studied by anyone, signed in or not.
   Visitors read them only through the `search_users`, `public_sets` and `public_set`

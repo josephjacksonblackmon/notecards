@@ -338,3 +338,16 @@ a.icon-btn { display: inline-flex; align-items: center; justify-content: center;
 #done:not([hidden]) { width: 100%; max-width: 560px; text-align: left; }
 .study-controls .btn { white-space: nowrap; padding: 0 6px; }
 .btn.mark-good, .btn.mark-bad { font-size: 15px; }
+
+/* ---------- stars ---------- */
+.card-row { position: relative; }
+.row-star, .card-star { border: 0; background: none; cursor: pointer; line-height: 1; color: var(--muted); font-size: 24px; padding: 8px; }
+.row-star { position: absolute; top: 2px; right: 4px; }
+.card-row.starred .row-star, .card-star.on { color: #f5a524; }
+.card-row.starred { border-color: color-mix(in srgb, #f5a524 55%, var(--border)); }
+.card-star { position: absolute; top: 6px; right: 8px; z-index: 3; font-size: 28px; }
+.star-filter { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.star-chip[aria-pressed="true"] { background: #f5a524; border-color: #f5a524; color: #1b1d28; }
+.star-chip:disabled { opacity: .5; cursor: default; }
+.star-wrong-row { display: flex; justify-content: center; margin-bottom: 8px; }
+.card-row .card-side { padding-right: 44px; }
