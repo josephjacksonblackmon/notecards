@@ -1,4 +1,5 @@
 import * as db from './db.js';
+import * as sync from './sync.js';
 
 const app = document.getElementById('app');
 
@@ -34,6 +35,7 @@ function overlay(innerHtml, onClose) {
     document.body.classList.remove('modal-open');
     document.removeEventListener('keydown', onKey);
     onClose(val);
+    if (refreshPending) setTimeout(refreshFromRemote, 0);
   };
   const onKey = (e) => { if (e.key === 'Escape') close(null); };
   document.addEventListener('keydown', onKey);
@@ -42,26 +44,37 @@ function overlay(innerHtml, onClose) {
   return { el, close };
 }
 
-// fields: [{ name, label, type: 'text'|'textarea', value, placeholder }]
+// fields: [{ name, label, type: 'text'|'textarea'|'email'|'password', value, placeholder, autocomplete }]
 // extraButton: optional label for a second submit button (e.g. "Save & add another"); result.extra === true when used.
-function openForm({ title, fields, submitLabel = 'Save', extraButton }) {
+// onSubmit: optional async (values) => any. The sheet stays open showing the error if it throws.
+// note: optional text shown under the title.
+// links: optional [{ label, value }] text buttons under the fields; picking one closes the sheet with
+//   { link: value, ...current field values }.
+function openForm({ title, fields, submitLabel = 'Save', extraButton, onSubmit, note, links = [] }) {
   return new Promise((resolve) => {
     const fieldHtml = fields.map((f) => {
       const common = `name="${f.name}" id="f-${f.name}" placeholder="${esc(f.placeholder || '')}" ${f.required === false ? '' : 'required'}`;
       const input = f.type === 'textarea'
         ? `<textarea ${common} rows="4">${esc(f.value || '')}</textarea>`
-        : `<input type="text" ${common} value="${esc(f.value || '')}" autocomplete="off" maxlength="200">`;
+        : `<input type="${f.type || 'text'}" ${common} value="${esc(f.value || '')}" autocomplete="${f.autocomplete || 'off'}" maxlength="200"${f.type === 'email' ? ' autocapitalize="off" inputmode="email"' : ''}>`;
+      if (f.type === 'password') {
+        // A Show button, so a typo in a masked password is visible before it's saved.
+        return `<label for="f-${f.name}">${esc(f.label)}</label>
+          <div class="pw-wrap">${input}<button type="button" class="pw-toggle" data-pw="${f.name}" aria-label="Show password" aria-pressed="false">Show</button></div>`;
+      }
       return `<label for="f-${f.name}">${esc(f.label)}</label>${input}`;
     }).join('');
     const o = overlay(`
       <form class="sheet" novalidate>
         <h2>${esc(title)}</h2>
+        ${note ? `<p class="sheet-note">${esc(note)}</p>` : ''}
         ${fieldHtml}
+        ${links.map((l, i) => `<button type="button" class="link-btn" data-link="${i}">${esc(l.label)}</button>`).join('')}
         <p class="form-error" hidden></p>
         <div class="sheet-actions">
           <button type="button" class="btn" data-act="cancel">Cancel</button>
-          ${extraButton ? `<button type="submit" class="btn" data-extra="1">${esc(extraButton)}</button>` : ''}
           <button type="submit" class="btn primary">${esc(submitLabel)}</button>
+          ${extraButton ? `<button type="submit" class="btn extra" data-extra="1">${esc(extraButton)}</button>` : ''}
         </div>
       </form>`, resolve);
     if (!o) return;
@@ -70,19 +83,53 @@ function openForm({ title, fields, submitLabel = 'Save', extraButton }) {
     let extra = false;
     form.querySelectorAll('[type=submit]').forEach((b) => b.addEventListener('click', () => { extra = !!b.dataset.extra; }));
     el.querySelector('[data-act=cancel]').onclick = () => close(null);
-    form.addEventListener('submit', (e) => {
-      e.preventDefault();
+    form.querySelectorAll('[data-pw]').forEach((b) => (b.onclick = () => {
+      const input = form.elements[b.dataset.pw];
+      const show = input.type === 'password';
+      input.type = show ? 'text' : 'password';
+      b.textContent = show ? 'Hide' : 'Show';
+      b.setAttribute('aria-pressed', show);
+      b.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    }));
+    form.querySelectorAll('[data-link]').forEach((b) => (b.onclick = () => {
       const values = {};
-      for (const f of fields) values[f.name] = form.elements[f.name].value.trim();
+      for (const f of fields) values[f.name] = f.type === 'password' ? '' : form.elements[f.name].value.trim();
+      close({ ...values, link: links[+b.dataset.link].value });
+    }));
+    const err = form.querySelector('.form-error');
+    let busy = false;
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (busy) return;
+      const values = {};
+      for (const f of fields) {
+        const v = form.elements[f.name].value;
+        values[f.name] = f.type === 'password' ? v : v.trim();
+      }
       const missing = fields.find((f) => f.required !== false && !values[f.name]);
       if (missing) {
-        const err = form.querySelector('.form-error');
         err.textContent = `${missing.label} can't be empty.`;
         err.hidden = false;
         form.elements[missing.name].focus();
         return;
       }
-      close({ ...values, extra });
+      const result = { ...values, extra };
+      if (onSubmit) {
+        busy = true;
+        err.hidden = true;
+        form.querySelectorAll('button').forEach((b) => (b.disabled = true));
+        try {
+          result.value = await onSubmit(result);
+        } catch (ex) {
+          err.textContent = ex.message || String(ex);
+          err.hidden = false;
+          return;
+        } finally {
+          busy = false;
+          form.querySelectorAll('button').forEach((b) => (b.disabled = false));
+        }
+      }
+      close(result);
     });
     // Submit single-line forms with Enter; textareas keep Enter for newlines (Cmd/Ctrl+Enter submits).
     form.addEventListener('keydown', (e) => {
@@ -113,11 +160,24 @@ function confirmDialog(message, okLabel = 'Delete') {
   });
 }
 
-function actionSheet(title, actions) {
+function alertDialog(message) {
+  return new Promise((resolve) => {
+    const o = overlay(`
+      <div class="sheet" role="alertdialog">
+        <p class="confirm-msg">${esc(message)}</p>
+        <div class="sheet-actions"><button type="button" class="btn primary" data-act="ok">OK</button></div>
+      </div>`, () => resolve());
+    if (!o) return;
+    o.el.querySelector('[data-act=ok]').onclick = () => o.close(true);
+  });
+}
+
+function actionSheet(title, actions, subtitle) {
   return new Promise((resolve) => {
     const o = overlay(`
       <div class="sheet menu">
         <h2>${esc(title)}</h2>
+        ${subtitle ? `<p class="sheet-note">${esc(subtitle)}</p>` : ''}
         ${actions.map((a, i) => `<button type="button" class="btn block ${a.danger ? 'danger' : ''}" data-i="${i}">${esc(a.label)}</button>`).join('')}
         <button type="button" class="btn block" data-act="cancel">Cancel</button>
       </div>`, resolve);
@@ -136,6 +196,141 @@ function toast(msg) {
   setTimeout(() => t.remove(), 2200);
 }
 
+// ---------- cloud sync UI ----------
+const SYNC_LABEL = { 'signed-out': 'Sign in to sync', syncing: 'Syncing…', synced: 'Synced', offline: 'Offline', error: 'Sync error' };
+
+function syncPill() {
+  const st = sync.getStatus();
+  return `<button class="sync-pill" data-sync="${st.state}" aria-label="Cloud sync: ${SYNC_LABEL[st.state] || ''}">
+    <span class="dot"></span><span class="sync-text">${SYNC_LABEL[st.state] || ''}</span></button>`;
+}
+
+function updateSyncPills() {
+  document.querySelectorAll('.sync-pill').forEach((el) => { el.outerHTML = syncPill(); });
+}
+
+function timeAgo(t) {
+  if (!t) return 'not yet';
+  const s = Math.round((Date.now() - t) / 1000);
+  if (s < 10) return 'just now';
+  if (s < 60) return `${s} seconds ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  return new Date(t).toLocaleString();
+}
+
+async function accountSheet() {
+  const st = sync.getStatus();
+  if (!st.user) {
+    const res = await openForm({
+      title: 'Sync across devices',
+      note: 'Sign in to keep your classes and cards in sync on all your devices. Cards already on this device are added to your account.',
+      fields: [
+        { name: 'email', label: 'Email', type: 'email', autocomplete: 'username', placeholder: 'you@example.com' },
+        { name: 'password', label: 'Password', type: 'password', autocomplete: 'current-password', placeholder: 'At least 6 characters' },
+      ],
+      submitLabel: 'Sign in',
+      extraButton: 'Create account',
+      links: [{ label: 'Forgot password? Change email?', value: 'forgot' }],
+      onSubmit: (v) => (v.extra ? sync.signUp(v.email, v.password) : sync.signIn(v.email, v.password).then(() => 'signed-in')),
+    });
+    if (res?.link === 'forgot') {
+      await forgotSheet(res.email);
+    } else if (res?.value === 'confirm-email') {
+      await alertDialog(`We sent a confirmation link to ${res.email}. Open it, then come back here and sign in.`);
+    } else if (res?.value === 'signed-in') {
+      toast('Signed in, syncing');
+      route();
+    }
+    return;
+  }
+  const detail = st.state === 'error' ? `Last sync failed: ${st.error}`
+    : st.state === 'offline' ? "You're offline. Changes are saved here and will sync when you reconnect."
+    : `Last synced ${timeAgo(st.lastSync)}.`;
+  const choice = await actionSheet(st.user.email, [
+    { label: 'Sync now', value: 'sync' },
+    { label: 'Change email or password', value: 'change' },
+    { label: 'Sign out', value: 'signout', danger: true },
+  ], detail);
+  if (choice === 'change') {
+    await changeAccountSheet({ recovery: false });
+  } else if (choice === 'sync') {
+    await sync.syncNow();
+    const after = sync.getStatus();
+    toast(after.state === 'synced' ? 'Synced' : after.error || "Couldn't sync right now");
+  } else if (choice === 'signout') {
+    if (!(await confirmDialog('Sign out? Your cards stay in your account and are removed from this device until you sign in again.', 'Sign out'))) return;
+    try {
+      await sync.signOut();
+      toast('Signed out');
+      go('#/');
+      route();
+    } catch (e) {
+      await alertDialog(e.message);
+    }
+  }
+}
+
+// Step 1 of a reset: email a link that signs the user in on this device.
+async function forgotSheet(email = '') {
+  const res = await openForm({
+    title: 'Reset password or email',
+    note: "Enter the email you signed up with. We'll send a link that signs you in, then you can set a new password, change your email, or both.",
+    fields: [{ name: 'email', label: 'Account email', type: 'email', autocomplete: 'username', value: email, placeholder: 'you@example.com' }],
+    submitLabel: 'Send link',
+    onSubmit: (v) => {
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v.email)) throw new Error('Enter a valid email address.');
+      return sync.requestPasswordReset(v.email);
+    },
+  });
+  if (!res) return;
+  await alertDialog(`If there's an account for ${res.email}, a reset link is on its way. Open it on this device, in the same browser you're using now. If you added Notecards to your Home Screen, open the link in Safari and reset there; the Home Screen app then signs in with the new password.`);
+}
+
+// Step 2 (after the reset link), or "Change email or password" while signed in.
+async function changeAccountSheet({ recovery }) {
+  const st = sync.getStatus();
+  if (!st.user) return;
+  const res = await openForm({
+    title: recovery ? 'Set a new password' : 'Change email or password',
+    note: recovery
+      ? `You're signed in as ${st.user.email}. Choose a new password. You can change your email here too.`
+      : 'Leave the password blank to keep your current one.',
+    fields: [
+      { name: 'password', label: 'New password', type: 'password', autocomplete: 'new-password', placeholder: 'At least 6 characters', required: recovery },
+      { name: 'email', label: 'Email', type: 'email', autocomplete: 'username', value: st.user.email },
+    ],
+    submitLabel: 'Save',
+    onSubmit: (v) => {
+      if (v.password && v.password.length < 6) throw new Error('Password must be at least 6 characters.');
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v.email)) throw new Error('Enter a valid email address.');
+      return sync.updateAccount({ password: v.password, email: v.email });
+    },
+  });
+  if (!res) {
+    if (recovery) toast('Password unchanged. You can change it later from the sync menu.');
+    return;
+  }
+  const done = [];
+  if (res.password) done.push('Password updated.');
+  if (res.value.emailPending) done.push(`To finish changing your email to ${res.email}, click the confirmation link we sent there. Supabase may also send one to your current address; confirm both. Until then, sign in with ${st.user.email}.`);
+  else if (res.email.toLowerCase() !== st.user.email.toLowerCase()) done.push(`Email changed to ${res.email}.`);
+  await alertDialog(done.join(' ') || 'Saved.');
+  sync.syncNow();
+}
+
+// Another device changed something: redraw the current screen, but never under an open sheet
+// or in the middle of a study session.
+let refreshPending = false;
+function refreshFromRemote() {
+  if (document.querySelector('.overlay') || location.hash.startsWith('#/study/')) { refreshPending = true; return; }
+  refreshPending = false;
+  route({ keepScroll: true });
+}
+
+document.addEventListener('click', (e) => {
+  if (e.target.closest('.sync-pill')) accountSheet();
+});
+
 // ---------- layout ----------
 function header({ title, back, crumbs = [], actions = '' }) {
   const crumbHtml = crumbs.length
@@ -145,7 +340,7 @@ function header({ title, back, crumbs = [], actions = '' }) {
     <header class="topbar">
       ${back ? `<a class="nav-back" href="${back}" aria-label="Back">‹</a>` : '<span class="nav-back-spacer"></span>'}
       <div class="titles">${crumbHtml}<h1>${esc(title)}</h1></div>
-      <div class="top-actions">${actions}</div>
+      <div class="top-actions">${sync.configured ? syncPill() : ''}${actions}</div>
     </header>`;
 }
 
@@ -457,7 +652,7 @@ function importData() {
 }
 
 // ---------- router ----------
-async function route() {
+async function route({ keepScroll = false } = {}) {
   closeActiveOverlay?.(); // a sheet never outlives its screen
   if (studyCleanup) { studyCleanup(); studyCleanup = null; }
   const [, screen, id] = (location.hash.replace(/^#/, '') || '/').split('/');
@@ -472,11 +667,18 @@ async function route() {
     console.error(e);
     app.innerHTML = `<main class="content"><div class="empty"><p>Something went wrong: ${esc(e.message)}</p><a class="btn" href="#/">Home</a></div></main>`;
   }
-  window.scrollTo(0, 0);
+  if (!keepScroll) window.scrollTo(0, 0);
 }
 
-window.addEventListener('hashchange', route);
-route();
+window.addEventListener('hashchange', () => route());
+sync.onStatus(updateSyncPills);
+sync.onRemoteChange(refreshFromRemote);
+sync.handleAuthRedirect().then((link) => {
+  route();
+  sync.start();
+  if (link?.recovery) changeAccountSheet({ recovery: true });
+  else if (link?.message) alertDialog(link.message);
+});
 
 if ('serviceWorker' in navigator && window.isSecureContext) {
   navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('SW registration failed', e));

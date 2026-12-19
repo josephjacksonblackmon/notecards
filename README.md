@@ -28,6 +28,20 @@ Find your Mac's address (`ipconfig getifaddr en0`) and open `http://<that-ip>:80
 in Safari. Everything works over plain http on your LAN except offline caching and
 "Add to Home Screen" as a full app, which need https. Use the live link above for those.
 
+## Cloud sync (optional)
+Tap **Sign in to sync** to create an account or sign in (Supabase, email + password).
+Each device keeps a full local copy and works offline; changes sync on open, a moment
+after each edit, and every minute while the app is open. Newest edit wins.
+**Forgot password? Change email?** on the sign-in sheet emails a link that opens a
+"Set a new password" screen; once signed in, the sync menu has **Change email or password**.
+
+- Backend: Supabase project set in `js/config.js` (the publishable key is meant to be public;
+  row-level security limits each user to their own rows).
+- Database setup: run `supabase/schema.sql` once in the Supabase SQL Editor
+  (confirm the "destructive operations" prompt; it only drops this script's own policy/trigger).
+- Auth → URL Configuration → Site URL should be the live app URL, so email links open it.
+- Sync code: `js/sync.js` (REST calls, no SDK); `js/db.js` tracks changes and soft-deletes.
+
 ## Where data lives
 In the browser's IndexedDB, on that device only (no account, no sync yet).
 Use the **⋯** button on the Classes screen to export a JSON backup or import one.

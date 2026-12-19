@@ -203,3 +203,39 @@ button { font: inherit; color: inherit; }
   .flip-card, #bar-fill { transition: none; }
   .overlay, .sheet, .toast { animation: none; }
 }
+
+/* ---------- sync ---------- */
+.top-actions { display: flex; align-items: center; gap: 4px; }
+.sync-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  min-height: 32px; padding: 0 12px; border-radius: 16px;
+  border: 1px solid var(--border); background: var(--surface);
+  font-size: 13px; font-weight: 600; color: var(--muted); cursor: pointer; white-space: nowrap;
+}
+.sync-pill .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+.sync-pill[data-sync="synced"] .dot { background: #12b76a; }
+.sync-pill[data-sync="syncing"] .dot { background: var(--accent); animation: pulse 1s ease-in-out infinite; }
+.sync-pill[data-sync="offline"] .dot { background: #f79009; }
+.sync-pill[data-sync="error"] .dot { background: var(--danger); }
+.sync-pill[data-sync="signed-out"] { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+@media (max-width: 400px) {
+  /* On narrow phones show just the dot once signed in; keep the "Sign in" prompt readable. */
+  .sync-pill:not([data-sync="signed-out"]) .sync-text { display: none; }
+  .sync-pill:not([data-sync="signed-out"]) { padding: 0 10px; }
+}
+@keyframes pulse { 50% { opacity: .3; } }
+.sheet-note { margin: -4px 0 8px; color: var(--muted); font-size: 14px; }
+.sheet-actions [data-act="cancel"] { order: -2; }
+.sheet-actions .btn.extra { order: -1; } /* shown before the primary, which stays the Enter-key default */
+.link-btn {
+  display: block; margin: 10px 0 0; padding: 6px 0; border: 0; background: none;
+  color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer; text-align: left;
+}
+.link-btn:hover { text-decoration: underline; }
+.pw-wrap { position: relative; }
+.pw-wrap input { padding-right: 68px; }
+.pw-toggle {
+  position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  min-height: 34px; padding: 0 10px; border: 0; border-radius: 8px; background: none;
+  color: var(--accent); font-size: 14px; font-weight: 600; cursor: pointer;
+}
