@@ -84,12 +84,27 @@ async function rpcAnon(name, args) {
   return json;
 }
 
+// ---------- public sets (readable by anyone, signed in or not) ----------
+// Network failures surface as a friendly message instead of a bare "Failed to fetch".
+async function rpcPublic(name, args) {
+  if (!configured) throw new Error('Public sets need the cloud sync to be set up.');
+  try {
+    return await rpcAnon(name, args);
+  } catch (e) {
+    if (e instanceof TypeError) throw new Error("Couldn't reach the server. Check your connection and try again.");
+    throw e;
+  }
+}
+export const searchUsers = (query) => rpcPublic('search_users', { p_query: query.trim() });
+export const publicSets = (username) => rpcPublic('public_sets', { p_username: username });
+export const publicSet = (username, setId) => rpcPublic('public_set', { p_username: username, p_set_id: setId });
+
 export async function usernameAvailable(username) {
   return rpcAnon('username_available', { p_username: normalizeUsername(username) });
 }
 
 // Loads this account's username into the session cache (null if it hasn't picked one).
-async function loadUsername() {
+export async function loadUsername() {
   const s = session();
   if (!s) return null;
   try {
@@ -368,7 +383,7 @@ export function start() {
   }
   if (isSignedIn()) {
     setStatus({ state: 'synced' });
-    if (session().user.username === undefined) loadUsername();
+    loadUsername(); // every start: the username may have been chosen or changed on another device
   }
   db.onLocalChange(() => {
     clearTimeout(pushTimer);

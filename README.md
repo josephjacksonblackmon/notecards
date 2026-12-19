@@ -42,6 +42,14 @@ after each edit, and every minute while the app is open. Newest edit wins.
 - Auth → URL Configuration → Site URL should be the live app URL, so email links open it.
 - Sync code: `js/sync.js` (REST calls, no SDK); `js/db.js` tracks changes and soft-deletes.
 
+## Study modes and public sets
+- Each set has **Study** (in order), **Shuffle** and **Review** (spaced repetition, `js/srs.js`).
+  Review progress is stored per card as `reviews` records and syncs like everything else.
+- A set can be **Public** or **Private** (default). Public sets are found by username under
+  ⌕ on the Classes screen, and can be opened and studied by anyone, signed in or not.
+  Visitors read them only through the `search_users`, `public_sets` and `public_set`
+  functions in `supabase/schema.sql`; the records table itself stays private.
+
 ## Where data lives
 In the browser's IndexedDB, on that device only (no account, no sync yet).
 Use the **⋯** button on the Classes screen to export a JSON backup or import one.

@@ -368,6 +368,7 @@ async function changeAccountSheet({ recovery }) {
 let refreshPending = false;
 function refreshFromRemote() {
   if (document.querySelector('.overlay') || /^#\/(study|review)\//.test(location.hash)) { refreshPending = true; return; }
+  if (/^#\/(explore|u\/)/.test(location.hash)) return; // these show other people's data, not this device's
   refreshPending = false;
   route({ keepScroll: true });
 }
@@ -401,7 +402,7 @@ async function renderLevel({ kind, parentKey, parentId, title, back, crumbs, emp
         <li class="row">
           <a class="row-main" href="${LEVEL[kind].route(r)}">
             <span class="row-title">${esc(r.name)}</span>
-            <span class="row-sub">${plural(counts[i], childNoun)}</span>
+            <span class="row-sub">${plural(counts[i], childNoun)}${r.public ? ' · <span class="badge">Public</span>' : ''}</span>
           </a>
           <button class="icon-btn" data-menu="${r.id}" aria-label="Options for ${esc(r.name)}">⋯</button>
         </li>`).join('')}</ul>`
@@ -420,9 +421,12 @@ async function renderLevel({ kind, parentKey, parentId, title, back, crumbs, emp
     const rec = rows.find((r) => r.id === btn.dataset.menu);
     const choice = await actionSheet(rec.name, [
       { label: 'Rename', value: 'rename' },
+      ...(kind === 'sets' ? [{ label: rec.public ? 'Make private' : 'Make public', value: 'visibility' }] : []),
       { label: `Delete ${noun}`, value: 'delete', danger: true },
     ]);
-    if (choice === 'rename') {
+    if (choice === 'visibility') {
+      if (await setVisibility(rec, !rec.public)) route({ keepScroll: true });
+    } else if (choice === 'rename') {
       const v = await openForm({ title: `Rename ${noun}`, fields: [{ name: 'name', label: 'Name', value: rec.name }] });
       if (v) { await db.update(kind, rec.id, { name: v.name }); route(); }
     } else if (choice === 'delete') {
@@ -460,7 +464,7 @@ async function homeScreen() {
     kind: 'classes', parentKey: null, parentId: null,
     title: 'Classes', emptyHint: 'No classes yet. Create one (e.g. "Biology 101") to get started.',
     childKind: 'folders', childNoun: 'folder',
-    headerActions: '<button class="icon-btn" id="more" aria-label="Backup and restore">⋯</button>',
+    headerActions: '<a class="icon-btn" href="#/explore" aria-label="Find public sets">⌕</a><button class="icon-btn" id="more" aria-label="Backup and restore">⋯</button>',
   });
   document.getElementById('more').onclick = async () => {
     const choice = await actionSheet('Backup', [
@@ -521,6 +525,11 @@ async function setScreen(id) {
           <a class="btn primary ${dis(reviewCount)}" href="#/review/${id}">Review${reviewCount ? ` (${reviewCount})` : ''}</a>
         </div>
       </div>
+      <div class="visibility-row">
+        <button class="chip" id="visibility" aria-pressed="${!!set.public}">${set.public ? '🌐 Public' : '🔒 Private'}</button>
+        <span class="muted small">${set.public ? 'Anyone can find and study this set.' : 'Only you can see this set.'}</span>
+        ${set.public ? '<button class="link-btn inline" id="share-link">Share link</button>' : ''}
+      </div>
       ${reviewNote ? `<p class="review-note">${esc(reviewNote)}${progress.size ? ' · <button class="link-btn inline" id="reset-progress">Reset progress</button>' : ''}</p>` : ''}
       ${cards.length ? `<ul class="cards">${cards.map((c) => `
         <li class="card-row" data-card="${c.id}" tabindex="0" role="button" aria-label="Edit card">
@@ -559,6 +568,10 @@ async function setScreen(id) {
       route();
     }
   };
+  document.getElementById('visibility').onclick = async () => {
+    if (await setVisibility(set, !set.public)) route({ keepScroll: true });
+  };
+  document.getElementById('share-link')?.addEventListener('click', () => shareSet(set));
   document.getElementById('reset-progress')?.addEventListener('click', async () => {
     if (!(await confirmDialog('Reset review progress for this set? Every card goes back to "new". Your cards themselves are kept.', 'Reset'))) return;
     await db.resetProgress(cards.map((c) => c.id));
@@ -574,13 +587,17 @@ let studyCleanup = null;
 async function studyScreen(id, opt) {
   const set = await db.get('sets', id);
   if (!set) return notFound();
-  const original = await db.list('cards', id);
-  let shuffled = opt === 'shuffle';
+  return studyView({ title: set.name, back: `#/set/${id}`, cards: await db.list('cards', id), shuffle: opt === 'shuffle' });
+}
+
+// Flip-card study of any list of cards (your own set, or someone's public set).
+function studyView({ title, back, cards: original, shuffle: startShuffled }) {
+  let shuffled = !!startShuffled;
   let order = shuffled ? srs.shuffle(original) : [...original];
   let i = 0, flipped = false, backFirst = false;
 
   app.innerHTML = `
-    ${header({ title: set.name, back: `#/set/${id}`, crumbs: [{ label: shuffled ? 'Studying, shuffled' : 'Studying', href: `#/set/${id}` }] })}
+    ${header({ title, back, crumbs: [{ label: shuffled ? 'Studying, shuffled' : 'Studying', href: back }] })}
     <main class="content study">
       <div class="study-progress"><span id="pos"></span><div class="bar"><div id="bar-fill"></div></div></div>
       <div class="flip-wrap" id="flip" tabindex="0" role="button" aria-label="Flip card">
@@ -792,6 +809,154 @@ async function reviewScreen(id) {
   showNext();
 }
 
+// ---------- public sets ----------
+const userHref = (u) => `#/u/${encodeURIComponent(u)}`;
+const publicSetHref = (u, setId) => `${userHref(u)}/${encodeURIComponent(setId)}`;
+
+// Turns a set public or private. Returns true if it changed.
+async function setVisibility(set, makePublic) {
+  if (!makePublic) {
+    await db.update('sets', set.id, { public: false });
+    sync.syncNow();
+    toast('Set is private');
+    return true;
+  }
+  if (!sync.configured) { await alertDialog('Public sets need cloud sync, which isn\'t set up in this copy of the app.'); return false; }
+  if (!sync.isSignedIn()) {
+    if (await confirmDialog('Public sets are shared from your account. Sign in or create an account first.', 'Sign in')) await signInSheet();
+    return false;
+  }
+  if (!sync.getStatus().user?.username) await sync.loadUsername(); // may have been chosen on another device
+  if (!sync.getStatus().user?.username) {
+    if (!(await confirmDialog('People find public sets by username. Choose a username first.', 'Choose username'))) return false;
+    await changeAccountSheet({ recovery: false });
+    if (!sync.getStatus().user?.username) return false;
+  }
+  const u = sync.getStatus().user.username;
+  if (!(await confirmDialog(`Make "${set.name}" public? Anyone can find it under @${u} and see all its cards. You can make it private again at any time.`, 'Make public'))) return false;
+  await db.update('sets', set.id, { public: true });
+  sync.syncNow();
+  toast('Set is public');
+  return true;
+}
+
+async function shareSet(set) {
+  const u = sync.getStatus().user?.username;
+  if (!u) return;
+  const url = `${location.origin}${location.pathname}${publicSetHref(u, set.id)}`;
+  try {
+    if (navigator.share) await navigator.share({ title: set.name, text: `Study "${set.name}" on Notecards`, url });
+    else { await navigator.clipboard.writeText(url); toast('Link copied'); }
+  } catch (e) {
+    if (e.name !== 'AbortError') await alertDialog(`Copy this link: ${url}`);
+  }
+}
+
+let lastSearch = '';
+async function exploreScreen() {
+  app.innerHTML = `
+    ${header({ title: 'Find public sets', back: '#/', crumbs: [{ label: 'Classes', href: '#/' }] })}
+    <main class="content">
+      <form class="search-box" role="search">
+        <input id="q" type="search" placeholder="Search usernames" aria-label="Search usernames"
+          autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" maxlength="20" value="${esc(lastSearch)}">
+      </form>
+      <div id="results"></div>
+    </main>`;
+  const input = document.getElementById('q');
+  const results = document.getElementById('results');
+  let timer = null, seq = 0;
+  const run = async () => {
+    const q = input.value.trim().toLowerCase().replace(/^@/, '');
+    lastSearch = input.value;
+    const mine = ++seq;
+    if (q.length < 2) {
+      results.innerHTML = '<div class="empty"><p>Type at least 2 letters of a username. Only people with at least one public set show up.</p></div>';
+      return;
+    }
+    results.innerHTML = '<p class="muted center">Searching…</p>';
+    try {
+      const users = await sync.searchUsers(q);
+      if (mine !== seq) return; // a newer search started
+      results.innerHTML = users.length
+        ? `<ul class="list">${users.map((u) => `
+            <li class="row"><a class="row-main" href="${userHref(u.username)}">
+              <span class="row-title">@${esc(u.username)}</span>
+              <span class="row-sub">${plural(u.public_sets, 'public set')}</span></a></li>`).join('')}</ul>`
+        : `<div class="empty"><p>No one matching "${esc(q)}" has public sets.</p></div>`;
+    } catch (e) {
+      if (mine === seq) results.innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`;
+    }
+  };
+  input.oninput = () => { clearTimeout(timer); timer = setTimeout(run, 300); };
+  input.form.onsubmit = (e) => { e.preventDefault(); clearTimeout(timer); input.blur(); run(); };
+  run();
+  input.focus();
+}
+
+async function userScreen(username) {
+  const crumbs = [{ label: 'Find public sets', href: '#/explore' }];
+  app.innerHTML = `${header({ title: `@${username}`, back: '#/explore', crumbs })}<main class="content"><p class="muted center">Loading…</p></main>`;
+  let sets;
+  try { sets = await sync.publicSets(username); } catch (e) {
+    app.querySelector('main').innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`;
+    return;
+  }
+  app.querySelector('main').innerHTML = sets.length
+    ? `<ul class="list">${sets.map((s) => `
+        <li class="row"><a class="row-main" href="${publicSetHref(username, s.id)}">
+          <span class="row-title">${esc(s.name)}</span>
+          <span class="row-sub">${plural(s.cards, 'card')} · updated ${dayAgo(s.updated_at)}</span></a></li>`).join('')}</ul>`
+    : `<div class="empty"><p>@${esc(username)} has no public sets.</p><a class="btn" href="#/explore">Search again</a></div>`;
+}
+
+async function publicSetScreen(username, setId, mode) {
+  const back = userHref(username);
+  app.innerHTML = `${header({ title: 'Public set', back, crumbs: [{ label: `@${username}`, href: back }] })}<main class="content"><p class="muted center">Loading…</p></main>`;
+  let set;
+  try { set = await sync.publicSet(username, setId); } catch (e) {
+    app.querySelector('main').innerHTML = `<div class="empty"><p>${esc(e.message)}</p></div>`;
+    return;
+  }
+  if (!set) {
+    app.querySelector('main').innerHTML = `<div class="empty"><p>This set doesn't exist or isn't public anymore.</p><a class="btn" href="${back}">See @${esc(username)}'s sets</a></div>`;
+    return;
+  }
+  const here = publicSetHref(username, setId);
+  if (mode === 'study' || mode === 'shuffle') {
+    if (!set.cards.length) { go(here); return; }
+    return studyView({ title: set.name, back: here, cards: set.cards, shuffle: mode === 'shuffle' });
+  }
+  const mine = sync.getStatus().user?.username === set.username;
+  const dis = (on) => (on ? '' : 'disabled" aria-disabled="true');
+  app.innerHTML = `
+    ${header({ title: set.name, back, crumbs: [{ label: `@${set.username}`, href: back }] })}
+    <main class="content">
+      <div class="set-bar">
+        <span>${plural(set.cards.length, 'card')} · by @${esc(set.username)}</span>
+        <div class="set-actions">
+          <a class="btn ${dis(set.cards.length)}" href="${here}/study">Study</a>
+          <a class="btn primary ${dis(set.cards.length)}" href="${here}/shuffle">Shuffle</a>
+        </div>
+      </div>
+      ${mine ? `<p class="review-note">This is your set, as others see it. <a href="#/set/${encodeURIComponent(set.id)}">Edit it</a></p>` : ''}
+      ${set.cards.length ? `<ul class="cards">${set.cards.map((c) => `
+        <li class="card-row readonly">
+          <div class="card-side"><span class="side-label">Front</span><p>${esc(c.front)}</p></div>
+          <div class="card-side"><span class="side-label">Back</span><p>${esc(c.back)}</p></div>
+        </li>`).join('')}</ul>`
+        : '<div class="empty"><p>This set has no cards yet.</p></div>'}
+    </main>`;
+}
+
+function dayAgo(t) {
+  const days = Math.floor((Date.now() - t) / 86400000);
+  if (days <= 0) return 'today';
+  if (days === 1) return 'yesterday';
+  if (days < 30) return `${days} days ago`;
+  return new Date(t).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+}
+
 function notFound() {
   app.innerHTML = `${header({ title: 'Not found', back: '#/' })}
     <main class="content"><div class="empty"><p>That item doesn't exist anymore.</p><a class="btn primary" href="#/">Go to Classes</a></div></main>`;
@@ -836,7 +1001,7 @@ function importData() {
 async function route({ keepScroll = false } = {}) {
   closeActiveOverlay?.(); // a sheet never outlives its screen
   if (studyCleanup) { studyCleanup(); studyCleanup = null; }
-  const [, screen, id, opt] = (location.hash.replace(/^#/, '') || '/').split('/');
+  const [, screen, id, opt, mode] = (location.hash.replace(/^#/, '') || '/').split('/').map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
   try {
     if (!screen) await homeScreen();
     else if (screen === 'class') await classScreen(id);
@@ -844,6 +1009,9 @@ async function route({ keepScroll = false } = {}) {
     else if (screen === 'set') await setScreen(id);
     else if (screen === 'study') await studyScreen(id, opt);
     else if (screen === 'review') await reviewScreen(id);
+    else if (screen === 'explore') await exploreScreen();
+    else if (screen === 'u' && id && !opt) await userScreen(id.toLowerCase());
+    else if (screen === 'u' && id) await publicSetScreen(id.toLowerCase(), opt, mode);
     else notFound();
   } catch (e) {
     console.error(e);

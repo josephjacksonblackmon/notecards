@@ -135,3 +135,62 @@ revoke execute on function public.email_for_login(text, text) from public;
 revoke execute on function public.handle_new_user() from public, anon, authenticated;
 grant execute on function public.username_available(text) to anon, authenticated;
 grant execute on function public.email_for_login(text, text) to anon, authenticated;
+
+-- ---------- Public sets ----------
+-- A set is public when its data has "public": true (toggled in the app). Other people never read
+-- the records table directly: these read-only functions return just public sets, their cards and
+-- the owner's username (never an email), so they work for signed-out visitors too.
+
+-- People whose username contains the search text and who have at least one public set.
+create or replace function public.search_users(p_query text)
+returns table (username text, public_sets bigint)
+language sql stable security definer set search_path = public
+as $$
+  with q as (select lower(trim(coalesce(p_query, ''))) as t)
+  select p.username, count(s.id)
+  from q, public.profiles p
+  join public.records s on s.user_id = p.user_id and s.kind = 'sets' and not s.deleted
+                       and s.data->'public' = 'true'::jsonb
+  where length(q.t) >= 2 and position(q.t in p.username) > 0
+  group by p.username, q.t
+  order by starts_with(p.username, q.t) desc, length(p.username), p.username
+  limit 25;
+$$;
+
+-- One person's public sets, with card counts.
+create or replace function public.public_sets(p_username text)
+returns table (id text, name text, cards bigint, updated_at bigint)
+language sql stable security definer set search_path = public
+as $$
+  select s.id, s.data->>'name',
+         (select count(*) from public.records c
+           where c.user_id = s.user_id and c.kind = 'cards' and not c.deleted and c.data->>'setId' = s.id),
+         s.updated_at
+  from public.profiles p
+  join public.records s on s.user_id = p.user_id and s.kind = 'sets' and not s.deleted
+                       and s.data->'public' = 'true'::jsonb
+  where p.username = lower(trim(p_username))
+  order by lower(s.data->>'name');
+$$;
+
+-- One public set and its cards (null if it doesn't exist or isn't public).
+create or replace function public.public_set(p_username text, p_set_id text)
+returns jsonb
+language sql stable security definer set search_path = public
+as $$
+  select jsonb_build_object(
+    'id', s.id, 'name', s.data->>'name', 'username', p.username, 'updatedAt', s.updated_at,
+    'cards', coalesce((
+      select jsonb_agg(jsonb_build_object('id', c.id, 'front', c.data->>'front', 'back', c.data->>'back')
+                       order by (c.data->>'order')::numeric nulls last, c.id)
+      from public.records c
+      where c.user_id = s.user_id and c.kind = 'cards' and not c.deleted and c.data->>'setId' = s.id
+    ), '[]'::jsonb))
+  from public.profiles p
+  join public.records s on s.user_id = p.user_id and s.kind = 'sets' and not s.deleted
+                       and s.data->'public' = 'true'::jsonb and s.id = p_set_id
+  where p.username = lower(trim(p_username));
+$$;
+
+revoke execute on function public.search_users(text), public.public_sets(text), public.public_set(text, text) from public;
+grant execute on function public.search_users(text), public.public_sets(text), public.public_set(text, text) to anon, authenticated;

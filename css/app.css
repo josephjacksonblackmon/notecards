@@ -260,3 +260,17 @@ button { font: inherit; color: inherit; }
 }
 .muted { color: var(--muted); font-size: 15px; }
 .done .btn { margin-top: 8px; }
+
+/* ---------- public sets ---------- */
+.badge { display: inline-block; padding: 0 7px; border-radius: 9px; font-size: 12px; font-weight: 600; line-height: 18px;
+  background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.visibility-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 0 0 12px; }
+.small { font-size: 13px; }
+.center { text-align: center; }
+.search-box { margin-bottom: 14px; }
+.search-box input { width: 100%; min-height: 46px; padding: 0 14px; font-size: 17px; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.search-box input:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: transparent; }
+.card-row.readonly { cursor: default; }
+a.icon-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; color: inherit; font-size: 22px; }
+.review-note a { color: var(--accent); }
