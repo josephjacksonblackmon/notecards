@@ -43,7 +43,9 @@ after each edit, and every minute while the app is open. Newest edit wins.
 - Sync code: `js/sync.js` (REST calls, no SDK); `js/db.js` tracks changes and soft-deletes.
 
 ## Study modes and public sets
-- Each set has **Study** (in order), **Shuffle** and **Review** (spaced repetition, `js/srs.js`).
+- Each set has **Study** (in order), **Shuffle**, **Quiz** (type the answer or multiple choice,
+  `js/quiz.js`; typed answers forgive case, punctuation and small typos) and **Review**
+  (spaced repetition, `js/srs.js`).
   Review progress is stored per card as `reviews` records and syncs like everything else.
 - A set can be **Public** or **Private** (default). Public sets are found by username under
   ⌕ on the Folders screen, and can be opened and studied by anyone, signed in or not.

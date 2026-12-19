@@ -1,6 +1,7 @@
 import * as db from './db.js';
 import * as sync from './sync.js';
 import * as srs from './srs.js';
+import * as quiz from './quiz.js';
 
 const app = document.getElementById('app');
 
@@ -366,7 +367,7 @@ async function changeAccountSheet({ recovery }) {
 // or in the middle of a study session.
 let refreshPending = false;
 function refreshFromRemote() {
-  if (document.querySelector('.overlay') || /^#\/(study|review)\//.test(location.hash)) { refreshPending = true; return; }
+  if (document.querySelector('.overlay') || /^#\/(study|review|quiz)\//.test(location.hash)) { refreshPending = true; return; }
   if (/^#\/(explore|u\/)/.test(location.hash)) return; // these show other people's data, not this device's
   refreshPending = false;
   route({ keepScroll: true });
@@ -509,6 +510,7 @@ async function setScreen(id) {
         <div class="set-actions">
           <a class="btn ${dis(cards.length)}" href="#/study/${id}">Study</a>
           <a class="btn ${dis(cards.length)}" href="#/study/${id}/shuffle">Shuffle</a>
+          <button class="btn" id="quiz"${cards.length ? '' : ' disabled'}>Quiz</button>
           <a class="btn primary ${dis(reviewCount)}" href="#/review/${id}">Review${reviewCount ? ` (${reviewCount})` : ''}</a>
         </div>
       </div>
@@ -555,6 +557,7 @@ async function setScreen(id) {
       route();
     }
   };
+  document.getElementById('quiz').onclick = () => pickQuiz(cards, `#/quiz/${id}`);
   document.getElementById('visibility').onclick = async () => {
     if (await setVisibility(set, !set.public)) route({ keepScroll: true });
   };
@@ -575,6 +578,15 @@ async function studyScreen(id, opt) {
   const set = await db.get('sets', id);
   if (!set) return notFound();
   return studyView({ title: set.name, back: `#/set/${id}`, cards: await db.list('cards', id), shuffle: opt === 'shuffle' });
+}
+
+async function quizScreen(id, mode) {
+  const set = await db.get('sets', id);
+  if (!set) return notFound();
+  if (mode !== 'type' && mode !== 'choice') { go(`#/set/${id}`); return; }
+  const cards = await db.list('cards', id);
+  if (!quiz.quizzable(cards).length || (mode === 'choice' && quiz.distinctAnswers(cards) < 2)) { go(`#/set/${id}`); return; }
+  return quizView({ title: set.name, back: `#/set/${id}`, cards, mode });
 }
 
 // Flip-card study of any list of cards (your own set, or someone's public set).
@@ -796,6 +808,183 @@ async function reviewScreen(id) {
   showNext();
 }
 
+// ---------- quizzes ----------
+// Asks which quiz to take, then opens it at `${baseHref}/type` or `${baseHref}/choice`.
+async function pickQuiz(cards, baseHref) {
+  const usable = quiz.quizzable(cards);
+  if (!usable.length) { await alertDialog('Add cards with both a front and a back to take a quiz.'); return; }
+  const mode = await actionSheet('Quiz', [
+    { label: 'Type the answer', value: 'type' },
+    { label: 'Multiple choice', value: 'choice' },
+  ], `${plural(usable.length, 'question')}, in random order. You'll see your score at the end.`);
+  if (!mode) return;
+  if (mode === 'choice' && quiz.distinctAnswers(cards) < 2) {
+    await alertDialog('Multiple choice needs at least 2 cards with different answers. Try typing the answer instead.');
+    return;
+  }
+  go(`${baseHref}/${mode}`);
+}
+
+// One quiz session. mode: 'type' (type the answer) or 'choice' (multiple choice).
+function quizView({ title, back, cards: allCards, mode }) {
+  const pool = quiz.quizzable(allCards);
+  let reverse = false;  // false: show front, answer with back
+  let questions, i, score, missed, answered;
+  const sides = () => (reverse ? ['back', 'front'] : ['front', 'back']);
+  const start = (list) => {
+    questions = quiz.shuffle(list);
+    i = 0; score = 0; missed = []; answered = false;
+    render();
+  };
+
+  app.innerHTML = `
+    ${header({ title, back, crumbs: [{ label: mode === 'type' ? 'Quiz: type the answer' : 'Quiz: multiple choice', href: back }] })}
+    <main class="content study quiz">
+      <div class="study-progress"><span id="pos"></span><div class="bar"><div id="bar-fill"></div></div><span id="score" class="quiz-score"></span></div>
+      <div id="stage" class="quiz-stage"></div>
+      <div class="study-options" id="options">
+        ${mode === 'choice' && quiz.distinctAnswers(allCards, 'front') < 2 ? '' : '<button class="chip" id="reverse" aria-pressed="false">Answer with front</button>'}
+        <button class="chip" id="restart">Start over</button>
+      </div>
+    </main>`;
+  const $ = (id) => document.getElementById(id);
+  const stage = $('stage');
+
+  const progress = () => {
+    const total = questions.length;
+    $('pos').textContent = i < total ? `${i + 1} / ${total}` : `${total} / ${total}`;
+    $('bar-fill').style.width = `${((i + (answered ? 1 : 0)) / total) * 100}%`;
+    $('score').textContent = `${score} ✓`;
+  };
+
+  const render = () => {
+    if (i >= questions.length) return finish();
+    answered = false;
+    const card = questions[i];
+    const [ask, ans] = sides();
+    const label = ask === 'front' ? 'Front' : 'Back';
+    if (mode === 'type') {
+      stage.innerHTML = `
+        <div class="quiz-card"><span class="side-label">${label}</span><p>${esc(card[ask])}</p></div>
+        <form class="quiz-answer" id="answer-form" autocomplete="off">
+          <label class="visually-hidden" for="answer">Your answer</label>
+          <input id="answer" type="text" placeholder="Type the ${ans}" autocapitalize="off" autocorrect="off" spellcheck="false" autocomplete="off" enterkeyhint="done">
+          <div class="quiz-feedback" id="feedback" aria-live="polite"></div>
+          <div class="quiz-buttons">
+            <button type="button" class="btn" id="dont-know">Don't know</button>
+            <button type="submit" class="btn primary" id="check">Check</button>
+          </div>
+        </form>`;
+      const input = $('answer');
+      $('answer-form').onsubmit = (e) => { e.preventDefault(); answered ? next() : checkTyped(input.value); };
+      $('dont-know').onclick = () => (answered ? next() : checkTyped(''));
+      input.focus();
+    } else {
+      const options = quiz.choicesFor(card, pool, ans);
+      stage.innerHTML = `
+        <div class="quiz-card"><span class="side-label">${label}</span><p>${esc(card[ask])}</p></div>
+        <div class="choices" role="group" aria-label="Choose the answer">
+          ${options.map((o, n) => `<button class="choice" data-n="${n}" aria-keyshortcuts="${n + 1}"><span class="choice-key">${n + 1}</span><span class="choice-text">${esc(o.text)}</span></button>`).join('')}
+        </div>
+        <div class="quiz-feedback" id="feedback" aria-live="polite"></div>
+        <div class="quiz-buttons single" id="next-row" hidden><button class="btn primary" id="next">Next</button></div>`;
+      stage.querySelectorAll('.choice').forEach((b) => (b.onclick = () => pickChoice(options, +b.dataset.n)));
+      $('next').onclick = next;
+      stage._options = options;
+    }
+    progress();
+  };
+
+  const record = (correct) => {
+    answered = true;
+    if (correct) score++;
+    else missed.push(questions[i]);
+    progress();
+  };
+
+  const checkTyped = (typed) => {
+    const card = questions[i];
+    const [, ans] = sides();
+    const g = quiz.grade(typed, card[ans]);
+    record(g.correct);
+    const input = $('answer');
+    input.readOnly = true;
+    input.classList.add(g.correct ? 'right' : 'wrong');
+    $('feedback').innerHTML = g.correct
+      ? `<p class="good">✓ ${g.note ? esc(g.note) : 'Correct'}</p>${g.kind === 'exact' ? '' : `<p class="answer-line">Answer: <strong>${esc(card[ans])}</strong></p>`}`
+      : `<p class="bad">${g.kind === 'blank' ? 'The answer was:' : '✗ Not quite. The answer was:'}</p><p class="answer-line"><strong>${esc(card[ans])}</strong></p>
+         ${g.kind === 'wrong' ? '<button type="button" class="link-btn inline" id="override">I was right, count it</button>' : ''}`;
+    $('override')?.addEventListener('click', () => {
+      score++; missed.pop(); progress();
+      $('feedback').innerHTML = `<p class="good">✓ Counted as correct</p><p class="answer-line">Answer: <strong>${esc(card[ans])}</strong></p>`;
+      input.classList.replace('wrong', 'right');
+      input.focus();
+    });
+    $('check').textContent = 'Next';
+    $('dont-know').hidden = true;
+    $('check').parentElement.classList.add('single');
+    input.focus(); // keep the keyboard up on iPhone, so Return goes to the next question
+  };
+
+  const pickChoice = (options, n) => {
+    if (answered) return;
+    const correct = options[n].correct;
+    record(correct);
+    stage.querySelectorAll('.choice').forEach((b, k) => {
+      b.disabled = true;
+      if (options[k].correct) b.classList.add('right');
+      else if (k === n) b.classList.add('wrong');
+    });
+    $('feedback').innerHTML = correct ? '<p class="good">✓ Correct</p>' : '<p class="bad">✗ Not quite. The right answer is highlighted.</p>';
+    $('next-row').hidden = false;
+    $('next').focus();
+  };
+
+  const next = () => { i++; render(); };
+
+  const finish = () => {
+    const total = questions.length;
+    const pct = Math.round((score / total) * 100);
+    $('pos').textContent = `${total} / ${total}`;
+    $('bar-fill').style.width = '100%';
+    $('score').textContent = `${score} ✓`;
+    const [ask, ans] = sides();
+    stage.innerHTML = `
+      <div class="done quiz-done">
+        <p class="quiz-result">${pct === 100 ? '🎉 ' : ''}${score} of ${total} correct <span class="muted">(${pct}%)</span></p>
+        ${missed.length ? `<h2 class="missed-title">To practice</h2>
+          <ul class="cards missed">${missed.map((c) => `
+            <li class="card-row readonly">
+              <div class="card-side"><span class="side-label">${ask === 'front' ? 'Front' : 'Back'}</span><p>${esc(c[ask])}</p></div>
+              <div class="card-side"><span class="side-label">${ans === 'front' ? 'Front' : 'Back'}</span><p>${esc(c[ans])}</p></div>
+            </li>`).join('')}</ul>` : '<p class="muted">You got every one.</p>'}
+        <div class="quiz-buttons">
+          ${missed.length ? `<button class="btn primary" id="retry">Retry ${plural(missed.length, 'missed card')}</button>` : ''}
+          <button class="btn${missed.length ? '' : ' primary'}" id="again">Start over</button>
+          <a class="btn" href="${back}">Back to set</a>
+        </div>
+      </div>`;
+    $('retry')?.addEventListener('click', () => start(missed));
+    $('again').onclick = () => start(pool);
+    ($('retry') || $('again')).focus();
+  };
+
+  $('restart').onclick = () => start(pool);
+  $('reverse')?.addEventListener('click', (e) => {
+    reverse = !reverse;
+    e.target.setAttribute('aria-pressed', reverse);
+    start(pool);
+  });
+  const onKey = (e) => {
+    if (document.querySelector('.overlay') || mode !== 'choice') return;
+    if (!answered && /^[1-9]$/.test(e.key) && stage._options?.[+e.key - 1]) pickChoice(stage._options, +e.key - 1);
+    else if (answered && e.key === 'Enter' && document.activeElement?.id !== 'next' && i < questions.length) { e.preventDefault(); next(); }
+  };
+  document.addEventListener('keydown', onKey);
+  studyCleanup = () => document.removeEventListener('keydown', onKey);
+  start(pool);
+}
+
 // ---------- public sets ----------
 const userHref = (u) => `#/u/${encodeURIComponent(u)}`;
 const publicSetHref = (u, setId) => `${userHref(u)}/${encodeURIComponent(setId)}`;
@@ -910,6 +1099,9 @@ async function publicSetScreen(username, setId, mode) {
     return;
   }
   const here = publicSetHref(username, setId);
+  if ((mode === 'type' || mode === 'choice') && quiz.quizzable(set.cards).length && (mode === 'type' || quiz.distinctAnswers(set.cards) >= 2)) {
+    return quizView({ title: set.name, back: here, cards: set.cards, mode });
+  }
   if (mode === 'study' || mode === 'shuffle') {
     if (!set.cards.length) { go(here); return; }
     return studyView({ title: set.name, back: here, cards: set.cards, shuffle: mode === 'shuffle' });
@@ -923,7 +1115,8 @@ async function publicSetScreen(username, setId, mode) {
         <span>${plural(set.cards.length, 'card')} · by @${esc(set.username)}</span>
         <div class="set-actions">
           <a class="btn ${dis(set.cards.length)}" href="${here}/study">Study</a>
-          <a class="btn primary ${dis(set.cards.length)}" href="${here}/shuffle">Shuffle</a>
+          <a class="btn ${dis(set.cards.length)}" href="${here}/shuffle">Shuffle</a>
+          <button class="btn primary" id="quiz"${set.cards.length ? '' : ' disabled'}>Quiz</button>
         </div>
       </div>
       ${mine ? `<p class="review-note">This is your set, as others see it. <a href="#/set/${encodeURIComponent(set.id)}">Edit it</a></p>` : ''}
@@ -934,6 +1127,7 @@ async function publicSetScreen(username, setId, mode) {
         </li>`).join('')}</ul>`
         : '<div class="empty"><p>This set has no cards yet.</p></div>'}
     </main>`;
+  document.getElementById('quiz').onclick = () => pickQuiz(set.cards, here);
 }
 
 function dayAgo(t) {
@@ -996,6 +1190,7 @@ async function route({ keepScroll = false } = {}) {
     else if (screen === 'set') await setScreen(id);
     else if (screen === 'study') await studyScreen(id, opt);
     else if (screen === 'review') await reviewScreen(id);
+    else if (screen === 'quiz') await quizScreen(id, opt);
     else if (screen === 'explore') await exploreScreen();
     else if (screen === 'u' && id && !opt) await userScreen(id.toLowerCase());
     else if (screen === 'u' && id) await publicSetScreen(id.toLowerCase(), opt, mode);

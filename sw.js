@@ -1,6 +1,6 @@
 // Offline support: serve the app shell from cache, refresh it in the background.
 // Bump VERSION when shipping changes so old caches are cleared.
-const VERSION = 'v8';
+const VERSION = 'v9';
 const CACHE = `notecards-${VERSION}`;
 const SHELL = [
   './',
@@ -11,6 +11,7 @@ const SHELL = [
   './js/sync.js',
   './js/config.js',
   './js/srs.js',
+  './js/quiz.js',
   './manifest.webmanifest',
   './icons/icon.svg',
   './icons/apple-touch-icon.png',
