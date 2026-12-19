@@ -92,7 +92,8 @@ export async function list(kind, parentId) {
   const db = await open();
   const store = db.transaction(kind).objectStore(kind);
   const { parentKey } = KINDS[kind];
-  const rows = parentKey ? await reqP(store.index(parentKey).getAll(parentId)) : await reqP(store.getAll());
+  // No parentId: every record of this kind (folders are listed this way since they became top-level).
+  const rows = parentKey && parentId !== undefined ? await reqP(store.index(parentKey).getAll(parentId)) : await reqP(store.getAll());
   return rows.filter(live).sort(byOrder);
 }
 
@@ -173,6 +174,34 @@ export async function importAll(data) {
   await done(tx);
   notify();
   return n;
+}
+
+// ---------- layout change: Class > Folder > Set became Folder > Set ----------
+// Classes are no longer shown; every folder is listed on the home screen. Folders keep their classId
+// (so a device still on an older version shows them as before). Where two folders would now share a
+// name, each gets its old class name in front: "Biology – Unit 1". Runs once per device.
+export async function flattenFolders() {
+  const KEY = 'notecards.layout';
+  if (localStorage.getItem(KEY) === 'folders') return 0;
+  const folders = await list('folders');
+  const classes = new Map((await list('classes')).map((c) => [c.id, c]));
+  const byName = new Map();
+  for (const f of folders) {
+    const k = (f.name || '').trim().toLowerCase();
+    byName.set(k, [...(byName.get(k) || []), f]);
+  }
+  let renamed = 0;
+  for (const group of byName.values()) {
+    if (group.length < 2) continue;
+    for (const f of group) {
+      const cls = classes.get(f.classId);
+      if (!cls) continue;
+      await update('folders', f.id, { name: `${cls.name} – ${f.name}` });
+      renamed++;
+    }
+  }
+  localStorage.setItem(KEY, 'folders');
+  return renamed;
 }
 
 // ---------- review progress ----------

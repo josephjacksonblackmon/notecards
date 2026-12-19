@@ -1,6 +1,6 @@
 # Notecards
 
-A study app for notecards, organized as **Class → Folder → Set → Card**.
+A study app for notecards, organized as **Folder → Set → Card**. (Older versions had a Class level above folders; `flattenFolders()` in `js/db.js` moves those folders to the top once per device, prefixing the class name where two folders share a name.)
 It is a plain HTML/CSS/JavaScript web app (no build step, no dependencies) that
 runs in any modern browser, including Safari on iPhone and iPad, and can be
 installed to the Home Screen as a PWA.
@@ -46,13 +46,13 @@ after each edit, and every minute while the app is open. Newest edit wins.
 - Each set has **Study** (in order), **Shuffle** and **Review** (spaced repetition, `js/srs.js`).
   Review progress is stored per card as `reviews` records and syncs like everything else.
 - A set can be **Public** or **Private** (default). Public sets are found by username under
-  ⌕ on the Classes screen, and can be opened and studied by anyone, signed in or not.
+  ⌕ on the Folders screen, and can be opened and studied by anyone, signed in or not.
   Visitors read them only through the `search_users`, `public_sets` and `public_set`
   functions in `supabase/schema.sql`; the records table itself stays private.
 
 ## Where data lives
 In the browser's IndexedDB, on that device only (no account, no sync yet).
-Use the **⋯** button on the Classes screen to export a JSON backup or import one.
+Use the **⋯** button on the Folders screen to export a JSON backup or import one.
 Note: Safari may clear site data for sites you haven't visited in a while unless the
 app is added to the Home Screen, so export backups now and then.
 

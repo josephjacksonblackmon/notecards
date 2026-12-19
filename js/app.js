@@ -12,7 +12,6 @@ const go = (hash) => { location.hash = hash; };
 
 // What each level is called, what it contains, and where it links.
 const LEVEL = {
-  classes: { noun: 'class', route: (r) => `#/class/${r.id}` },
   folders: { noun: 'folder', route: (r) => `#/folder/${r.id}` },
   sets: { noun: 'set', route: (r) => `#/set/${r.id}` },
 };
@@ -257,7 +256,7 @@ async function accountSheet() {
 async function signInSheet(login = '') {
   const res = await openForm({
     title: 'Sync across devices',
-    note: 'Sign in to keep your classes and cards in sync on all your devices. Cards already on this device are added to your account.',
+    note: 'Sign in to keep your folders and cards in sync on all your devices. Cards already on this device are added to your account.',
     fields: [
       { name: 'login', label: 'Email or username', type: 'text', noCaps: true, autocomplete: 'username', value: login, placeholder: 'you@example.com or username' },
       { name: 'password', label: 'Password', type: 'password', autocomplete: 'current-password', placeholder: 'Your password' },
@@ -390,7 +389,7 @@ function header({ title, back, crumbs = [], actions = '' }) {
     </header>`;
 }
 
-// Generic list screen for classes, folders and sets.
+// Generic list screen for folders (home) and sets (inside a folder).
 async function renderLevel({ kind, parentKey, parentId, title, back, crumbs, emptyHint, childKind, childNoun, headerActions = '', footer = '' }) {
   const rows = await db.list(kind, parentId);
   const counts = childKind ? await Promise.all(rows.map((r) => db.count(childKind, r.id))) : [];
@@ -430,7 +429,7 @@ async function renderLevel({ kind, parentKey, parentId, title, back, crumbs, emp
       const v = await openForm({ title: `Rename ${noun}`, fields: [{ name: 'name', label: 'Name', value: rec.name }] });
       if (v) { await db.update(kind, rec.id, { name: v.name }); route(); }
     } else if (choice === 'delete') {
-      const below = { classes: ' and all its folders, sets and cards', folders: ' and all its sets and cards', sets: ' and all its cards' }[kind];
+      const below = { folders: ' and all its sets and cards', sets: ' and all its cards' }[kind];
       if (await confirmDialog(`Delete "${rec.name}"${below}? This can't be undone.`)) {
         await db.remove(kind, rec.id);
         route();
@@ -444,7 +443,7 @@ async function ancestry(kind, id) {
   const chain = [];
   let k = kind, rec = await db.get(kind, id);
   if (!rec) return null;
-  const parentOf = { cards: ['sets', 'setId'], sets: ['folders', 'folderId'], folders: ['classes', 'classId'] };
+  const parentOf = { cards: ['sets', 'setId'], sets: ['folders', 'folderId'] };
   const all = { [kind]: rec };
   while (parentOf[k]) {
     const [pk, field] = parentOf[k];
@@ -452,7 +451,6 @@ async function ancestry(kind, id) {
     if (!parent) break;
     all[pk] = parent; k = pk; rec = parent;
   }
-  if (all.classes) chain.push({ label: all.classes.name, href: `#/class/${all.classes.id}` });
   if (all.folders) chain.push({ label: all.folders.name, href: `#/folder/${all.folders.id}` });
   if (all.sets) chain.push({ label: all.sets.name, href: `#/set/${all.sets.id}` });
   return { all, chain };
@@ -461,9 +459,9 @@ async function ancestry(kind, id) {
 // ---------- screens ----------
 async function homeScreen() {
   await renderLevel({
-    kind: 'classes', parentKey: null, parentId: null,
-    title: 'Classes', emptyHint: 'No classes yet. Create one (e.g. "Biology 101") to get started.',
-    childKind: 'folders', childNoun: 'folder',
+    kind: 'folders', parentKey: null, parentId: undefined,
+    title: 'Folders', emptyHint: 'No folders yet. Create one (e.g. "Biology 101") to hold your sets.',
+    childKind: 'sets', childNoun: 'set',
     headerActions: '<a class="icon-btn" href="#/explore" aria-label="Find public sets">⌕</a><button class="icon-btn" id="more" aria-label="Backup and restore">⋯</button>',
   });
   document.getElementById('more').onclick = async () => {
@@ -476,23 +474,12 @@ async function homeScreen() {
   };
 }
 
-async function classScreen(id) {
-  const rec = await db.get('classes', id);
-  if (!rec) return notFound();
-  await renderLevel({
-    kind: 'folders', parentKey: 'classId', parentId: id,
-    title: rec.name, back: '#/', crumbs: [{ label: 'Classes', href: '#/' }],
-    emptyHint: 'No folders in this class yet. Folders group related sets, e.g. "Unit 1".',
-    childKind: 'sets', childNoun: 'set',
-  });
-}
-
 async function folderScreen(id) {
   const a = await ancestry('folders', id);
   if (!a) return notFound();
   await renderLevel({
     kind: 'sets', parentKey: 'folderId', parentId: id,
-    title: a.all.folders.name, back: a.chain[0]?.href || '#/', crumbs: a.chain.slice(0, -1),
+    title: a.all.folders.name, back: '#/', crumbs: [{ label: 'Folders', href: '#/' }],
     emptyHint: 'No sets in this folder yet. A set is a deck of notecards.',
     childKind: 'cards', childNoun: 'card',
   });
@@ -855,7 +842,7 @@ async function shareSet(set) {
 let lastSearch = '';
 async function exploreScreen() {
   app.innerHTML = `
-    ${header({ title: 'Find public sets', back: '#/', crumbs: [{ label: 'Classes', href: '#/' }] })}
+    ${header({ title: 'Find public sets', back: '#/', crumbs: [{ label: 'Folders', href: '#/' }] })}
     <main class="content">
       <form class="search-box" role="search">
         <input id="q" type="search" placeholder="Search usernames" aria-label="Search usernames"
@@ -1004,7 +991,7 @@ async function route({ keepScroll = false } = {}) {
   const [, screen, id, opt, mode] = (location.hash.replace(/^#/, '') || '/').split('/').map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
   try {
     if (!screen) await homeScreen();
-    else if (screen === 'class') await classScreen(id);
+    else if (screen === 'class') { history.replaceState(null, '', '#/'); await homeScreen(); } // classes are gone
     else if (screen === 'folder') await folderScreen(id);
     else if (screen === 'set') await setScreen(id);
     else if (screen === 'study') await studyScreen(id, opt);
@@ -1023,7 +1010,8 @@ async function route({ keepScroll = false } = {}) {
 window.addEventListener('hashchange', () => route());
 sync.onStatus(updateSyncPills);
 sync.onRemoteChange(refreshFromRemote);
-sync.handleAuthRedirect().then((link) => {
+db.flattenFolders().catch((e) => console.warn('Folder layout update failed', e))
+  .then(() => sync.handleAuthRedirect()).then((link) => {
   route();
   sync.start();
   if (link?.recovery) changeAccountSheet({ recovery: true });
